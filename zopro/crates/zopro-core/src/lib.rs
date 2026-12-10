@@ -31,6 +31,7 @@ mod msm_affine;
 mod selftest;
 mod simd;
 mod solver;
+pub use solver::SolveError;
 #[cfg(test)]
 mod testing;
 pub mod verify;
@@ -844,7 +845,7 @@ impl Key {
         false
     }
     pub fn solve_parts(&self, witness: &[u8]) -> Result<Vec<u8>, JsError> {
-        self.solve(witness).map_err(|error| JsError::new(&error))
+        self.solve(witness).map_err(|error| JsError::new(&error.to_string()))
     }
     /// Proves on the CPU from now on: a host whose GPU failed, or whose GPU
     /// proof did not verify, lets the GPU go. The CPU proves with the
@@ -894,7 +895,9 @@ impl Key {
             zopro_wgpu::profile::record_cpu(name, clock.elapsed().as_secs_f64() * 1000.0);
             clock = crate::time::Instant::now();
         };
-        let solution = plan.solve_in(&frs(witness), self.domain).map_err(|e| JsError::new(&e))?;
+        let solution = plan
+            .solve_in(&frs(witness), self.domain)
+            .map_err(|e| JsError::new(&e.to_string()))?;
         let sa: Vec<_> = plan.a_indices.iter().map(|&i| solution.w[i as usize]).collect();
         let sb: Vec<_> = plan.b_indices.iter().map(|&i| solution.w[i as usize]).collect();
         let sk: Vec<Fr> = solution.w[plan.n_public..].to_vec();
@@ -1049,19 +1052,6 @@ impl Key {
             output_g2(&mut out, bs2);
             Ok(js_sys::Uint8Array::from(out.as_slice()).into())
         }))
-    }
-    /// `solve_parts` for hosts outside JavaScript, with a plain error.
-    pub fn solve(&self, witness: &[u8]) -> Result<Vec<u8>, String> {
-        let plan = self.solver.as_ref().ok_or("no prepared solver")?;
-        if !witness.len().is_multiple_of(32) {
-            return Err("invalid witness encoding".into());
-        }
-        let started = crate::time::Instant::now();
-        let solver::Solution { mut w, a, b, c } = plan.solve_in(&frs(witness), self.domain)?;
-        trace("solve", started);
-        let mut sa: Vec<_> = plan.a_indices.iter().map(|&i| w[i as usize]).collect();
-        let mut sb: Vec<_> = plan.b_indices.iter().map(|&i| w[i as usize]).collect();
-        self.compute_parts(&mut sa, &mut sb, &mut w[plan.n_public..], a, b, c)
     }
     pub fn commitment(
         &self,
@@ -1303,7 +1293,9 @@ impl Key {
     #[doc(hidden)]
     pub fn msm_scalars(&self, witness: &[u8]) -> Result<[Vec<Fr>; 3], String> {
         let plan = self.solver.as_ref().ok_or("no prepared solver")?;
-        let solution = plan.solve_in(&frs(witness), self.domain)?;
+        let solution = plan
+            .solve_in(&frs(witness), self.domain)
+            .map_err(|e| e.to_string())?;
         Ok([
             plan.a_indices.iter().map(|&i| solution.w[i as usize]).collect(),
             plan.b_indices.iter().map(|&i| solution.w[i as usize]).collect(),
@@ -1713,6 +1705,23 @@ pub fn decode_g2(data: &[u8]) -> Vec<G2Affine> {
 }
 pub fn decode_frs(data: &[u8]) -> Vec<Fr> {
     frs(data)
+}
+
+impl Key {
+    /// `solve_parts` for hosts outside JavaScript: an unsatisfied
+    /// constraint is told apart from every other failure.
+    pub fn solve(&self, witness: &[u8]) -> Result<Vec<u8>, SolveError> {
+        let plan = self.solver.as_ref().ok_or("no prepared solver")?;
+        if !witness.len().is_multiple_of(32) {
+            return Err("invalid witness encoding".into());
+        }
+        let started = crate::time::Instant::now();
+        let solver::Solution { mut w, a, b, c } = plan.solve_in(&frs(witness), self.domain)?;
+        trace("solve", started);
+        let mut sa: Vec<_> = plan.a_indices.iter().map(|&i| w[i as usize]).collect();
+        let mut sb: Vec<_> = plan.b_indices.iter().map(|&i| w[i as usize]).collect();
+        Ok(self.compute_parts(&mut sa, &mut sb, &mut w[plan.n_public..], a, b, c)?)
+    }
 }
 
 #[cfg(all(test, gpu_any))]

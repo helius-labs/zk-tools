@@ -19,7 +19,7 @@
 //! ```
 use zopro_bn254::Fr;
 use zopro_core::{
-    Key, Points,
+    Key, Points, SolveError,
     artifact::Artifact,
     groth16::{self, FixedPoints},
     verify::{Proof, VerifyingKey, public_witness},
@@ -36,7 +36,9 @@ pub use zopro_core;
 pub enum Error {
     /// The assignment does not give the key's inputs.
     Witness(String),
-    /// The kernel could not prove (an unsatisfied constraint, a failed GPU).
+    /// The witness does not satisfy the circuit's constraint `constraint`.
+    Unsatisfied { constraint: usize },
+    /// The kernel could not prove (a failed GPU, a damaged key).
     Prove(String),
     /// The proof did not verify with the key's verifying key.
     Unverified,
@@ -46,6 +48,9 @@ impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Witness(message) | Self::Prove(message) => f.write_str(message),
+            Self::Unsatisfied { constraint } => {
+                write!(f, "constraint #{constraint} is not satisfied")
+            }
             Self::Unverified => f.write_str("the proof did not verify"),
         }
     }
@@ -182,11 +187,15 @@ impl Prover {
             let started = zopro_core::time::Instant::now();
             let parts = match self.key.solve(&encoded) {
                 Ok(parts) => parts,
+                // The CPU solves on every path, so no GPU can change this.
+                Err(SolveError::Unsatisfied { constraint }) => {
+                    return Err(Error::Unsatisfied { constraint });
+                }
                 Err(error) if self.key.has_gpu() => {
                     self.fall_back(&format!("the GPU failed ({error})"))?;
                     continue;
                 }
-                Err(error) => return Err(Error::Prove(error)),
+                Err(error) => return Err(Error::Prove(error.to_string())),
             };
             let prove_ms = started.elapsed().as_millis() as u64;
             match finish(
@@ -246,7 +255,10 @@ impl Prover {
                 finish(&parts, &witness, public, &fixed, &verifying_key, prove_ms)
             }));
         }
-        let parts = self.key.solve(&encoded).map_err(Error::Prove)?;
+        let parts = self.key.solve(&encoded).map_err(|error| match error {
+            SolveError::Unsatisfied { constraint } => Error::Unsatisfied { constraint },
+            SolveError::Failed(message) => Error::Prove(message),
+        })?;
         let prove_ms = started.elapsed().as_millis() as u64;
         let result = finish(
             &parts,
@@ -257,6 +269,12 @@ impl Prover {
             prove_ms,
         );
         Ok(Box::pin(async move { result }))
+    }
+
+    /// Delta in G2 of the key's verifying key, as gnark encodes it
+    /// (`RawBytes`: x.c1, x.c0, y.c1, y.c0, each 32 bytes big-endian).
+    pub fn vk_delta_g2(&self) -> &[u8; 128] {
+        self.verifying_key.delta2_raw()
     }
 
     /// Whether `proof` proves `public` (the constant one apart).
