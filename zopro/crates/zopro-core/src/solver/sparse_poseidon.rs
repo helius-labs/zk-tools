@@ -108,7 +108,7 @@ fn zeros(n: usize) -> Option<Vec<Fr>> {
 }
 struct Pattern {
     t: usize,
-    #[cfg(any(test, not(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios", target_os = "android")))))]
+    #[cfg(any(test, not(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))))]
     partial: usize,
     n: usize,
     d: usize,
@@ -201,7 +201,7 @@ impl Pattern {
         assert_eq!(c, count);
         Some(Self {
             t,
-            #[cfg(any(test, not(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios", target_os = "android")))))]
+            #[cfg(any(test, not(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))))]
             partial,
             n,
             d,
@@ -245,7 +245,7 @@ impl Pattern {
         }
         true
     }
-    #[cfg(any(test, not(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios", target_os = "android")))))]
+    #[cfg(any(test, not(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))))]
     fn tag(&self, p: &Plan, task: &mut [u32]) -> usize {
         tag_spans(p, task, self.t, self.partial, |span, meta| {
             self.recognizes(p, span, meta)
@@ -380,7 +380,7 @@ impl Plan {
         if !s.refined.is_empty() {
             return false;
         }
-        #[cfg(not(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+        #[cfg(not(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios"))))]
         if !crate::simd::cpu_option("ZOPRO_CPU_SPARSE_POSEIDON") {
             return false;
         }
@@ -394,36 +394,29 @@ impl Plan {
         let mut counts = [0usize; 14];
         for t in 2..=13 {
             let (partial, a) = parameters(t);
-            #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios", target_os = "android")))]
+            #[cfg(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))]
             {
                 use rayon::prelude::*;
                 // Initialize the symbolic matrix once, only after a task
                 // matches the operation shape. Leaf tasks are independent.
                 let pattern = std::sync::OnceLock::new();
                 let tasks = s.epochs.par_iter_mut();
-                #[cfg(any(target_os = "ios", target_os = "android"))]
+                #[cfg(target_os = "ios")]
                 let tasks = tasks.flat_map(|epoch| epoch.par_iter_mut());
                 #[cfg(target_os = "macos")]
                 let tasks = tasks.flat_map_iter(|epoch| epoch);
-                let tag = |task: &mut Vec<u32>| {
-                    tag_spans(self, task, t, partial, |span, meta| {
-                        pattern
-                            .get_or_init(|| Pattern::new(t, partial, a))
-                            .as_ref()
-                            .is_some_and(|p| p.recognizes(self, span, meta))
+                counts[t] = tasks
+                    .map(|task| {
+                        tag_spans(self, task, t, partial, |span, meta| {
+                            pattern
+                                .get_or_init(|| Pattern::new(t, partial, a))
+                                .as_ref()
+                                .is_some_and(|p| p.recognizes(self, span, meta))
+                        })
                     })
-                };
-                #[cfg(target_os = "android")]
-                let tasks = tasks.filter(|task| !s.refined.contains_key(&((task[0] & INDEX) as usize)));
-                counts[t] = tasks.map(tag).sum();
-                #[cfg(target_os = "android")]
-                if !s.refined.is_empty() {
-                    counts[t] += s.refined.par_iter_mut()
-                        .flat_map(|(_, waves)| waves.par_iter_mut())
-                        .flat_map(|wave| wave.par_iter_mut()).map(tag).sum::<usize>();
-                }
+                    .sum();
             }
-            #[cfg(not(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios", target_os = "android"))))]
+            #[cfg(not(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios"))))]
             {
                 let Some(pattern) = Pattern::new(t, partial, a) else {
                     break;
@@ -440,24 +433,20 @@ impl Plan {
         }
         let emit = std::env::var("ZOPRO_CPU_POSEIDON_EMIT");
         if emit.as_deref() == Ok("1")
-            || (cfg!(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios", target_os = "android")))
+            || (cfg!(all(target_arch = "aarch64", any(target_os = "macos", target_os = "ios")))
                 && emit.as_deref() != Ok("0"))
         {
-            #[cfg(any(target_os = "ios", target_os = "android"))]
+            #[cfg(target_os = "ios")]
             {
                 use rayon::prelude::*;
-                let tasks = s.epochs.par_iter_mut().flat_map(|epoch| epoch.par_iter_mut());
-                #[cfg(target_os = "android")]
-                let tasks = tasks.filter(|task| !s.refined.contains_key(&((task[0] & INDEX) as usize)));
-                tasks.for_each(|task| { compile_emits(self, task); });
-                #[cfg(target_os = "android")]
-                if !s.refined.is_empty() {
-                    s.refined.par_iter_mut().flat_map(|(_, waves)| waves.par_iter_mut())
-                        .flat_map(|wave| wave.par_iter_mut())
-                        .for_each(|task| { compile_emits(self, task); });
-                }
+                s.epochs
+                    .par_iter_mut()
+                    .flat_map(|epoch| epoch.par_iter_mut())
+                    .for_each(|task| {
+                        compile_emits(self, task);
+                    });
             }
-            #[cfg(not(any(target_os = "ios", target_os = "android")))]
+            #[cfg(not(target_os = "ios"))]
             {
                 for task in s.epochs.iter_mut().flatten() {
                     if !s.refined.contains_key(&((task[0] & INDEX) as usize)) {
@@ -471,38 +460,6 @@ impl Plan {
         }
         if std::env::var("ZOPRO_CPU_POSEIDON_TRACE").as_deref() == Ok("1") {
             eprintln!("POSEIDON_SPANS {counts:?}");
-        }
-        #[cfg(all(target_os = "android", feature = "trace"))]
-        if std::env::var("ZOPRO_ANDROID_POSEIDON_WAVES").as_deref() == Ok("1") {
-            let mut totals = [0usize; 14];
-            for (epoch_id, epoch) in s.epochs.iter().enumerate() {
-                let mut waves = Vec::<usize>::new();
-                for task in epoch.iter().filter(|task| self.poseidon_task(task)) {
-                    let mut pos = 0;
-                    let mut wave = 0;
-                    while pos < task.len() {
-                        let width = (task[pos] >> 28) as usize;
-                        if width == 0 {
-                            pos += 1;
-                            continue;
-                        }
-                        totals[width] += 1;
-                        if width == 3 {
-                            if waves.len() <= wave {
-                                waves.push(0);
-                            }
-                            waves[wave] += 1;
-                            wave += 1;
-                        }
-                        let (partial, _) = parameters(width);
-                        pos += 3 * (7 * width + partial);
-                    }
-                }
-                if !waves.is_empty() {
-                    log::info!("ZOPRO_TRACE android-poseidon-waves epoch={epoch_id} width=3 waves={waves:?}");
-                }
-            }
-            log::info!("ZOPRO_TRACE android-poseidon-widths {totals:?}");
         }
         counts.into_iter().any(|count| count != 0)
     }
@@ -530,20 +487,8 @@ impl Plan {
                 pos += 1;
             } else {
                 let (partial, a) = parameters(t);
-                #[cfg(all(target_os = "android", target_arch = "aarch64", not(no_asm)))]
-                {
-                    static SPECIALIZED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                    let enabled = SPECIALIZED.get_or_init(|| {
-                        std::env::var("ZOPRO_ANDROID_POSEIDON_WIDTH3").as_deref() == Ok("1")
-                    });
-                    if t == 3 && *enabled {
-                        unsafe { self.run_poseidon::<3>(&task[pos..], t, partial, a, v)? };
-                        pos += 3 * (7 * t + partial);
-                        continue;
-                    }
-                }
                 unsafe {
-                    self.run_poseidon::<0>(&task[pos..], t, partial, a, v)?;
+                    self.run_poseidon(&task[pos..], t, partial, a, v)?;
                 }
                 pos += 3 * (7 * t + partial);
             }
@@ -586,21 +531,21 @@ impl Plan {
             *v.w.add(wires[0]) = square;
             *v.w.add(wires[1]) = fourth;
             *v.w.add(wires[2]) = fifth;
-            v.a.add(rows[0]).write(x);
-            v.b.add(rows[0]).write(x);
-            v.a.add(rows[1]).write(square);
-            v.b.add(rows[1]).write(square);
-            v.a.add(rows[2]).write(if normal { x } else { fourth });
-            v.b.add(rows[2]).write(if normal { fourth } else { x });
+            *v.a.add(rows[0]) = x;
+            *v.b.add(rows[0]) = x;
+            *v.a.add(rows[1]) = square;
+            *v.b.add(rows[1]) = square;
+            *v.a.add(rows[2]) = if normal { x } else { fourth };
+            *v.b.add(rows[2]) = if normal { fourth } else { x };
             if !v.c.is_null() {
-                v.c.add(rows[0]).write(square);
-                v.c.add(rows[1]).write(fourth);
-                v.c.add(rows[2]).write(fifth);
+                *v.c.add(rows[0]) = square;
+                *v.c.add(rows[1]) = fourth;
+                *v.c.add(rows[2]) = fifth;
             }
         }
         fifth
     }
-    unsafe fn run_poseidon<const WIDTH: usize>(
+    unsafe fn run_poseidon(
         &self,
         task: &[u32],
         t: usize,
@@ -608,8 +553,6 @@ impl Plan {
         a: &[Fr],
         v: View,
     ) -> Result<(), SolveError> {
-        let t = if WIDTH == 0 { t } else { WIDTH };
-        let partial = if WIDTH == 3 { 57 } else { partial };
         for &id in &task[..3 * t] {
             unsafe {
                 self.run(&self.ops[(id & INDEX) as usize], v)?;
@@ -626,20 +569,6 @@ impl Plan {
         }
         fn dense(s: &mut [Fr; 13], t: usize, a: &[Fr], offset: usize) {
             let mut next = [Fr::ZERO; 13];
-            #[cfg(all(target_os = "android", target_arch = "aarch64", not(no_asm)))]
-            if t == 3 {
-                static SUM3: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                let enabled = SUM3.get_or_init(|| std::env::var("ZOPRO_ANDROID_SOLVER_SUM3").as_deref() == Ok("1"));
-                if *enabled {
-                    let inputs = [s[0], s[1], s[2]];
-                    for (i, output) in next[..3].iter_mut().enumerate() {
-                        let row = offset + i * 3;
-                        *output = Fr::sum_of_three_products([a[row], a[row + 1], a[row + 2]], inputs);
-                    }
-                    *s = next;
-                    return;
-                }
-            }
             for i in 0..t {
                 if t == 3 {
                     let row = offset + i * 3;
@@ -667,24 +596,13 @@ impl Plan {
         c += 1;
         for r in 0..partial {
             let offset = sparse + r * (2 * t - 1);
-            let constant = if r + 1 < partial {
+            let mut rest = if r + 1 < partial {
                 let z = a[c];
                 c += 1;
                 z
             } else {
                 Fr::ZERO
             };
-            #[cfg(all(target_os = "android", target_arch = "aarch64", not(no_asm)))]
-            if WIDTH == 3 {
-                let head = unsafe { self.emit_poseidon(task, t, partial, k, x, v) };
-                k += 1;
-                let coefficients = [a[offset], a[offset + 1], a[offset + 2]];
-                x = constant + Fr::sum_of_three_products(coefficients, [head, s[1], s[2]]);
-                s[1] += a[offset + 3] * head;
-                s[2] += a[offset + 4] * head;
-                continue;
-            }
-            let mut rest = constant;
             if t == 3 {
                 rest += Fr::sum_of_products(&a[offset + 1], &s[1], &a[offset + 2], &s[2]);
             } else {

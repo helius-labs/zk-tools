@@ -153,14 +153,7 @@ impl Reservation {
             all(gpu, target_os = "ios", target_arch = "aarch64")
         )))]
         {
-            let max_domain = if cfg!(all(target_os = "android", target_arch = "aarch64"))
-                && std::env::var("ZOPRO_ANDROID_BOUNDED_POSEIDON").as_deref() == Ok("1")
-            {
-                2 * MAX_DOMAIN
-            } else {
-                MAX_DOMAIN
-            };
-            Self::acquire_with_headroom(domain, max_domain, peak, headroom)
+            Self::acquire_with_headroom(domain, MAX_DOMAIN, peak, headroom)
         }
     }
 
@@ -245,7 +238,6 @@ fn macos_free_memory() -> Option<usize> {
 #[cfg(any(
     zopro_live_preparation_charge,
     all(gpu, target_os = "ios"),
-    all(gpu_wgpu, target_os = "android", target_arch = "aarch64"),
     all(target_os = "macos", target_arch = "aarch64")
 ))]
 pub(crate) fn allocation_bytes<T>(values: &Vec<T>) -> Option<usize> {

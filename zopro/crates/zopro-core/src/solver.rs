@@ -420,33 +420,12 @@ pub(crate) struct Plan {
 #[derive(Default)]
 struct Schedule {
     epochs: Vec<Vec<Vec<u32>>>,
-    #[cfg(all(any(target_os = "ios", target_os = "android"), zopro_sparse_poseidon))]
+    #[cfg(all(target_os = "ios", zopro_sparse_poseidon))]
     poseidon_leaves: bool,
     // A replacement for one oversized serial component. Local waves join
     // before advancing; the component's external inputs are already ready.
     refined: FxMap<usize, Vec<Vec<Vec<u32>>>>,
     _reservation: Option<crate::preparation::Reservation>,
-}
-
-/// A solver output region. Android Vulkan memory may allow writes only,
-/// so the common initialization writes through its raw pointer.
-struct OutputRow<'a> {
-    start: *mut Fr,
-    len: usize,
-    borrow: core::marker::PhantomData<&'a mut [core::mem::MaybeUninit<Fr>]>,
-}
-
-// SAFETY: each OutputRow exclusively owns writes to a distinct region, and
-// its owner keeps that region live until the initializing worker joins.
-unsafe impl Send for OutputRow<'_> {}
-
-impl OutputRow<'_> {
-    fn clear_from(&mut self, from: usize) {
-        assert!(from <= self.len);
-        // SAFETY: this is the exclusive writable tail of the output row.
-        // All-zero bytes are Fr::ZERO in its four-limb representation.
-        unsafe { self.start.add(from).write_bytes(0, self.len - from) };
-    }
 }
 
 /// Raw access to the solution's vectors for the parallel solve: every op
@@ -627,13 +606,6 @@ pub(crate) struct Solution {
     pub(crate) a: Vec<Fr>,
     pub(crate) b: Vec<Fr>,
     pub(crate) c: Vec<Fr>,
-}
-
-#[derive(Default)]
-struct SolveStorage<'a> {
-    rows: Option<[OutputRow<'a>; 3]>,
-    wires: Option<Vec<Fr>>,
-    clean_rows: bool,
 }
 
 pub(crate) struct LinearCTerm {
@@ -1401,7 +1373,7 @@ impl Plan {
         materialize_c: bool,
         pool: Option<&rayon::ThreadPool>,
     ) -> Result<Solution, SolveError> {
-        self.solve_with_storage(witness, domain, slots, materialize_c, pool, SolveStorage::default())
+        self.solve_with_storage(witness, domain, slots, materialize_c, pool, None)
     }
 
     #[cfg(gpu)]
@@ -1419,79 +1391,7 @@ impl Plan {
         if domain < self.n_constraints || !ab_valid || !c_valid {
             return Err("invalid Metal evaluation workspace".into());
         }
-        let rows = rows.map(|row| OutputRow {
-            start: row.as_mut_ptr().cast(),
-            len: row.len(),
-            borrow: core::marker::PhantomData,
-        });
-        self.solve_with_storage(witness, domain, slots, materialize_c, None, SolveStorage {
-            rows: Some(rows), ..SolveStorage::default()
-        })
-    }
-
-    /// SAFETY: both pointers remain exclusive disjoint writable regions
-    /// containing n active field elements until the method returns.
-    #[cfg(all(gpu_wgpu, target_os = "android"))]
-    pub(crate) unsafe fn solve_with_vulkan_rows(
-        &self,
-        witness: &[Fr],
-        domain: usize,
-        slots: &[usize],
-        [a, b]: [*mut Fr; 2],
-        n: usize,
-    ) -> Result<Solution, SolveError> {
-        if n != self.n_constraints || domain < n {
-            return Err("invalid Vulkan evaluation workspace".into());
-        }
-        let empty = core::ptr::NonNull::<Fr>::dangling().as_ptr();
-        let rows = [(a, n), (b, n), (empty, 0)].map(|(start, len)| OutputRow {
-            start,
-            len,
-            borrow: core::marker::PhantomData,
-        });
-        self.solve_with_storage(witness, domain, slots, false, None, SolveStorage {
-            rows: Some(rows), ..SolveStorage::default()
-        })
-    }
-
-    /// The caller supplies zeroed rows. The buffer owner clears the previous
-    /// proof's values after transfer, before making the storage reusable.
-    #[cfg(all(gpu_wgpu, target_os = "android"))]
-    pub(crate) fn solve_with_clean_euler_rows(
-        &self,
-        witness: &[Fr],
-        domain: usize,
-        slots: &[usize],
-        rows: &mut [Vec<Fr>; 2],
-        wires: Option<Vec<Fr>>,
-    ) -> Result<Solution, SolveError> {
-        let [a, b] = rows;
-        if a.len() != self.n_constraints || b.len() != self.n_constraints || domain < a.len()
-            || wires.as_ref().is_some_and(|w| w.len() != self.n_wires + self.n_slots)
-        {
-            return Err("invalid recycled Euler evaluation rows".into());
-        }
-        let empty = core::ptr::NonNull::<Fr>::dangling().as_ptr();
-        let rows = [(a.as_mut_ptr(), a.len()), (b.as_mut_ptr(), b.len()), (empty, 0)].map(|(start, len)| OutputRow {
-            start,
-            len,
-            borrow: core::marker::PhantomData,
-        });
-        self.solve_with_storage(witness, domain, slots, false, None, SolveStorage {
-            rows: Some(rows), wires, clean_rows: true,
-        })
-    }
-
-    #[cfg(all(gpu_wgpu, target_os = "android"))]
-    pub(crate) fn clear_euler_wires(&self, wires: &mut Vec<Fr>) {
-        use rayon::prelude::*;
-        // Retained expression slots may still hold values beyond the wires
-        // and selected slots returned to the MSMs. Clear the whole region.
-        wires.resize(self.n_wires + self.n_slots, Fr::ZERO);
-        wires.par_chunks_mut(4096).for_each(|chunk| {
-            chunk.fill(Fr::ZERO);
-            std::hint::black_box(&*chunk);
-        });
+        self.solve_with_storage(witness, domain, slots, materialize_c, None, Some(rows))
     }
 
     fn solve_with_storage(
@@ -1501,16 +1401,14 @@ impl Plan {
         slots: &[usize],
         materialize_c: bool,
         pool: Option<&rayon::ThreadPool>,
-        storage: SolveStorage<'_>,
+        mut rows: Option<[&mut [core::mem::MaybeUninit<Fr>]; 3]>,
     ) -> Result<Solution, SolveError> {
         if witness.len() != self.n_inputs - 1 {
             return Err(SolveError::Failed("invalid witness size".into()));
         }
         let started = crate::time::Instant::now();
-        let SolveStorage { mut rows, wires, clean_rows } = storage;
         let uninitialized =
             self.use_uninitialized() && *self.definite.get_or_init(|| self.definitely_writes_all());
-        let uninitialized_wires = uninitialized && wires.is_none();
         let row = || {
             if uninitialized {
                 Vec::with_capacity(domain.max(self.n_constraints))
@@ -1520,9 +1418,7 @@ impl Plan {
         };
         let (mut w, (mut a, (mut b, mut c))) = rayon::join(
             || {
-                if let Some(wires) = wires {
-                    wires
-                } else if uninitialized_wires {
+                if uninitialized {
                     Vec::with_capacity(self.n_wires + self.n_slots)
                 } else {
                     crate::zero_frs(self.n_wires + self.n_slots, 0)
@@ -1533,20 +1429,19 @@ impl Plan {
                     // The solver overwrites every constraint row on the
                     // audited uninitialized path. Clear the domain padding
                     // as well as any row not covered by that audit.
-                    if !clean_rows {
-                        let from = if uninitialized { self.n_constraints } else { 0 };
-                        rayon::join(
-                            || a.clear_from(from),
-                            || rayon::join(
-                                || b.clear_from(from),
-                                || {
-                                    if materialize_c {
-                                        c.clear_from(from);
-                                    }
-                                },
-                            ),
-                        );
-                    }
+                    let from = if uninitialized { self.n_constraints } else { 0 };
+                    let zero = core::mem::MaybeUninit::new(Fr::ZERO);
+                    rayon::join(
+                        || a[from..].fill(zero),
+                        || rayon::join(
+                            || b[from..].fill(zero),
+                            || {
+                                if materialize_c {
+                                    c[from..].fill(zero);
+                                }
+                            },
+                        ),
+                    );
                     (Vec::new(), (Vec::new(), Vec::new()))
                 } else {
                     rayon::join(row, || {
@@ -1556,7 +1451,7 @@ impl Plan {
             },
         );
         let started = crate::trace("solve-allocate", started);
-        if uninitialized_wires {
+        if uninitialized {
             let spare = w.spare_capacity_mut();
             spare[0].write(Fr::ONE);
             for (out, value) in spare[1..self.n_inputs].iter_mut().zip(witness) {
@@ -1567,7 +1462,7 @@ impl Plan {
             w[1..self.n_inputs].copy_from_slice(witness);
         }
         let (row_a, row_b, row_c) = match rows.as_mut() {
-            Some([a, b, c]) => (a.start, b.start, c.start),
+            Some([a, b, c]) => (a.as_mut_ptr().cast(), b.as_mut_ptr().cast(), c.as_mut_ptr().cast()),
             None => (a.as_mut_ptr(), b.as_mut_ptr(), c.as_mut_ptr()),
         };
         let view = View {
@@ -1588,9 +1483,7 @@ impl Plan {
             // On an error above, vector lengths remain zero and no uninitialized
             // field can be observed or dropped. All scheduled writes completed.
             unsafe {
-                if uninitialized_wires {
-                    w.set_len(self.n_wires + self.n_slots);
-                }
+                w.set_len(self.n_wires + self.n_slots);
                 if rows.is_none() {
                     a.set_len(self.n_constraints);
                     b.set_len(self.n_constraints);
@@ -1626,7 +1519,7 @@ impl Plan {
                     unsafe { self.run(op, view)? };
                 }
             } else if schedule.refined.is_empty() {
-                #[cfg(all(any(target_os = "ios", target_os = "android"), zopro_sparse_poseidon))]
+                #[cfg(all(target_os = "ios", zopro_sparse_poseidon))]
                 // SAFETY: the schedule orders all writes and the audit records tagged leaves.
                 unsafe {
                     if schedule.poseidon_leaves {
@@ -1635,7 +1528,7 @@ impl Plan {
                         self.execute_leaf_epochs::<false>(schedule, view)?;
                     }
                 }
-                #[cfg(not(all(any(target_os = "ios", target_os = "android"), zopro_sparse_poseidon)))]
+                #[cfg(not(all(target_os = "ios", zopro_sparse_poseidon)))]
                 // SAFETY: the normal platform schedule orders all initialized reads.
                 unsafe { self.execute_leaf_epochs::<{ cfg!(zopro_sparse_poseidon) }>(schedule, view)? };
             } else {
@@ -1657,10 +1550,7 @@ impl Plan {
         view: View,
     ) -> Result<(), SolveError> {
         let claims = solver_task_claims();
-        #[cfg(all(target_os = "android", feature = "trace"))]
-        let observed = (std::env::var("ZOPRO_ANDROID_EULER_STREAM_PROFILE").as_deref() == Ok("1"))
-            .then(crate::time::Instant::now);
-        for (_epoch_index, epoch) in schedule.epochs.iter().enumerate() {
+        for epoch in &schedule.epochs {
             visit_solver_tasks(epoch, claims, |task| {
                 #[cfg(zopro_sparse_poseidon)]
                 if POSEIDON && self.poseidon_task(task) {
@@ -1672,11 +1562,6 @@ impl Plan {
                     unsafe { self.run(&self.ops[op as usize], view) }
                 })
             })?;
-            #[cfg(all(target_os = "android", feature = "trace"))]
-            if let Some(start) = observed {
-                log::info!("ZOPRO_TRACE android-euler-epoch-ready epoch={_epoch_index} {:.3} ms",
-                          start.elapsed().as_secs_f64() * 1000.0);
-            }
         }
         Ok(())
     }
@@ -1925,12 +1810,13 @@ impl Plan {
 
     /// Prepare a bounded schedule while the key still owns the plan exclusively.
     #[cfg(all(
-        any(all(gpu, target_os = "ios"), target_os = "android"),
+        gpu,
+        target_os = "ios",
         target_arch = "aarch64",
         zopro_bounded_schedule,
         zopro_sparse_poseidon
     ))]
-    pub(crate) fn prepare_bounded_poseidon(&mut self) -> bool {
+    pub(crate) fn prepare_ios_poseidon(&mut self) -> bool {
         if self.schedule.get().is_some() {
             return true;
         }
@@ -1939,86 +1825,14 @@ impl Plan {
         } else {
             6
         };
-        #[cfg(target_os = "android")]
-        let local = std::env::var("ZOPRO_ANDROID_SOLVER_LOCAL_BANDS").ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .filter(|&value| (2..=32).contains(&value)).unwrap_or(0);
-        #[cfg(target_os = "android")]
-        let minimum = std::env::var("ZOPRO_ANDROID_SOLVER_LOCAL_MIN_OPS").ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .filter(|&value| value >= 4096).unwrap_or(16_384);
-        #[cfg(not(target_os = "android"))]
-        let (local, minimum) = (0, 0);
-        let Some(mut schedule) = bounded::build(self, epochs, local, minimum) else {
+        let Some(mut schedule) = bounded::build(self, epochs, 0, 0) else {
             return false;
         };
-        #[cfg(all(target_os = "android", feature = "trace"))]
-        if std::env::var("ZOPRO_ANDROID_EULER_STREAM_PROFILE").as_deref() == Ok("1") {
-            self.trace_euler_tile_readiness(&schedule);
-        }
         if !self.tag_poseidon(&mut schedule) {
             return false;
         }
         schedule.poseidon_leaves = true;
         self.schedule.set(schedule).is_ok()
-    }
-
-    /// Earliest completed epoch after which every source of an inverse FFT tile
-    /// can be read, assuming the standard 128-entry quotient workgroups.
-    #[cfg(all(target_os = "android", target_arch = "aarch64", feature = "trace",
-              zopro_bounded_schedule, zopro_sparse_poseidon))]
-    fn trace_euler_tile_readiness(&self, schedule: &Schedule) {
-        let count = schedule.epochs.len();
-        if count == 0 || count >= usize::from(u8::MAX) {
-            return;
-        }
-        let active = self.n_constraints;
-        let domain = active.next_power_of_two();
-        let mut ready = vec![0u8; domain];
-        ready[..active].fill(u8::MAX);
-        let longest: Vec<_> = schedule.epochs.iter()
-            .map(|tasks| tasks.iter().map(Vec::len).max().unwrap_or(0))
-            .collect();
-        log::info!("ZOPRO_TRACE android-euler-epoch-task-size longest={longest:?} refined={}", schedule.refined.len());
-        for (epoch, tasks) in schedule.epochs.iter().enumerate() {
-            for &op in tasks.iter().flatten() {
-                if let Op::Constraint(step) = &self.ops[op as usize] {
-                    ready[step.constraint()] = epoch as u8;
-                }
-            }
-        }
-        if ready[..active].contains(&u8::MAX) {
-            log::info!("ZOPRO_TRACE android-euler-row-readiness incomplete schedule");
-            return;
-        }
-        let mut release = vec![0usize; count];
-        for &epoch in &ready[..active] {
-            release[usize::from(epoch)] += 1;
-        }
-        log::info!("ZOPRO_TRACE android-euler-row-readiness domain={domain} counts={release:?}");
-        let mut remaining = domain.trailing_zeros();
-        let mut pass = 0;
-        while remaining != 0 {
-            let levels = remaining.div_ceil(remaining.div_ceil(6));
-            let stride = 1 << (remaining - levels);
-            let rows = 1 << levels;
-            let columns = 1 << (7 - levels).min(remaining - levels);
-            let mut release = vec![0usize; count];
-            for block in ready.chunks_exact_mut(rows * stride) {
-                for stripe in (0..stride).step_by(columns) {
-                    let tile = (0..rows).map(|row| row * stride + stripe);
-                    let epoch = tile.clone().flat_map(|first| &block[first..first + columns])
-                        .copied().max().expect("nonempty FFT tile");
-                    release[usize::from(epoch)] += 1;
-                    for first in tile {
-                        block[first..first + columns].fill(epoch);
-                    }
-                }
-            }
-            log::info!("ZOPRO_TRACE android-euler-tile-readiness pass={pass} levels={levels} counts={release:?}");
-            remaining -= levels;
-            pass += 1;
-        }
     }
 
     /// The epochs and their tasks (see Schedule).
@@ -2058,7 +1872,7 @@ impl Plan {
         #[cfg(not(all(zopro_sparse_poseidon, target_os = "macos", target_arch = "aarch64")))]
         {
             let mut schedule = self.build_schedule_before_poseidon(epochs, workspace, exact);
-            #[cfg(all(zopro_sparse_poseidon, not(any(target_os = "ios", target_os = "android"))))]
+            #[cfg(all(zopro_sparse_poseidon, not(target_os = "ios")))]
             self.tag_poseidon(&mut schedule);
             schedule
         }
@@ -2239,7 +2053,7 @@ impl Plan {
         }
         Schedule {
             _reservation: None,
-            #[cfg(all(any(target_os = "ios", target_os = "android"), zopro_sparse_poseidon))]
+            #[cfg(all(target_os = "ios", zopro_sparse_poseidon))]
             poseidon_leaves: false,
             epochs,
             refined,
@@ -2312,14 +2126,9 @@ impl Plan {
     unsafe fn execute_schedule(&self, schedule: &Schedule, v: View) -> Result<(), SolveError> {
         let claims = solver_task_claims();
         let serial = |task: &[u32]| -> Result<(), SolveError> {
-            #[cfg(all(zopro_sparse_poseidon, not(any(target_os = "ios", target_os = "android"))))]
+            #[cfg(all(zopro_sparse_poseidon, not(target_os = "ios")))]
             if self.poseidon_task(task) {
                 // SAFETY: only prepared, encoding-eligible leaves carry tags.
-                return unsafe { self.run_poseidon_task(task, v) };
-            }
-            #[cfg(all(target_os = "android", zopro_sparse_poseidon))]
-            if schedule.poseidon_leaves && self.poseidon_task(task) {
-                // SAFETY: only the leaves of a refined component are tagged.
                 return unsafe { self.run_poseidon_task(task, v) };
             }
             for &op in task {
@@ -2330,10 +2139,7 @@ impl Plan {
             }
             Ok(())
         };
-        #[cfg(all(target_os = "android", feature = "trace"))]
-        let observed = (std::env::var("ZOPRO_ANDROID_EULER_STREAM_PROFILE").as_deref() == Ok("1"))
-            .then(crate::time::Instant::now);
-        for (_epoch_index, epoch) in schedule.epochs.iter().enumerate() {
+        for epoch in &schedule.epochs {
             visit_solver_tasks(epoch, claims, |task| {
                 if let Some(waves) = schedule.refined.get(&(task[0] as usize)) {
                     for wave in waves {
@@ -2344,11 +2150,6 @@ impl Plan {
                     serial(task)
                 }
             })?;
-            #[cfg(all(target_os = "android", feature = "trace"))]
-            if let Some(start) = observed {
-                log::info!("ZOPRO_TRACE android-euler-epoch-ready epoch={_epoch_index} {:.3} ms",
-                           start.elapsed().as_secs_f64() * 1000.0);
-            }
         }
         Ok(())
     }
@@ -2437,30 +2238,6 @@ impl Plan {
                 return Ok(());
             }
         };
-        #[cfg(target_os = "android")]
-        let euler_fast = v.c.is_null() && {
-            static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            *ENABLED.get_or_init(|| std::env::var("ZOPRO_ANDROID_SOLVER_DIRECT_MUL").as_deref() == Ok("1"))
-        };
-        #[cfg(not(target_os = "android"))]
-        let euler_fast = false;
-        if euler_fast && step.sums().is_empty() {
-            if let ([Expression::Wire(a), Expression::Wire(b), Expression::Zero], Some(assignment)) =
-                (&step.expressions, &step.assignment)
-            {
-                if assignment.side() == 2 && assignment.coefficient() == 1 {
-                    let left = get(*a as usize);
-                    let right = get(*b as usize);
-                    set(assignment.wire(), left * right);
-                    // SAFETY: the schedule gives each constraint its own row.
-                    unsafe {
-                        v.a.add(step.constraint()).write(left);
-                        v.b.add(step.constraint()).write(right);
-                    }
-                    return Ok(());
-                }
-            }
-        }
         let mut slot = self.n_wires + step.first_slot();
         let mut chain = Fr::ZERO;
         let sums = &self.sums[step.sums()];
@@ -2567,22 +2344,15 @@ impl Plan {
                     _ => term * self.inverses.get(assignment.inverse),
                 },
             );
-        } else {
-            let satisfied = if euler_fast && values[2].is_zero() {
-                values[0].is_zero() || values[1].is_zero()
-            } else {
-                values[0] * values[1] == values[2]
-            };
-            if !satisfied {
-                return Err(fail());
-            }
+        } else if values[0] * values[1] != values[2] {
+            return Err(fail());
         }
         // SAFETY: each constraint's row is written by its own op only.
         unsafe {
-            v.a.add(step.constraint()).write(values[0]);
-            v.b.add(step.constraint()).write(values[1]);
+            *v.a.add(step.constraint()) = values[0];
+            *v.b.add(step.constraint()) = values[1];
             if !v.c.is_null() {
-                v.c.add(step.constraint()).write(values[2]);
+                *v.c.add(step.constraint()) = values[2];
             }
         }
         Ok(())

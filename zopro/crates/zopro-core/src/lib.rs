@@ -29,8 +29,6 @@ mod lagrange;
 mod msm;
 #[cfg(not(target_arch = "wasm32"))]
 mod msm_affine;
-#[cfg(all(gpu_wgpu, target_os = "android", feature = "trace"))]
-mod android_euler_row_profile;
 #[cfg(all(
     zopro_g2_horner_buckets,
     target_arch = "x86_64",
@@ -356,90 +354,13 @@ struct Gpu {
 }
 #[cfg(gpu_wgpu)]
 struct Gpu {
-    #[cfg(not(target_os = "android"))]
     a: std::sync::Mutex<zopro_wgpu::G1Msm>,
-    #[cfg(not(target_os = "android"))]
     b: std::sync::Mutex<zopro_wgpu::G1Msm>,
-    #[cfg(not(target_os = "android"))]
     k: std::sync::Mutex<zopro_wgpu::G1Msm>,
-    #[cfg(target_os = "android")]
-    witness: Option<[std::sync::Mutex<zopro_wgpu::G1Msm>; 3]>,
     z: std::sync::Mutex<zopro_wgpu::G1Msm>,
     b2: Option<std::sync::Mutex<zopro_wgpu::G2Msm>>,
     b2_cut: usize,
     quotient: std::sync::Mutex<zopro_wgpu::Quotient>,
-    #[cfg(target_os = "android")]
-    euler_h_cpu: usize,
-    #[cfg(target_os = "android")]
-    euler_h_tiles: std::sync::Mutex<Vec<(usize, zopro_wgpu::G1Msm)>>,
-    #[cfg(target_os = "android")]
-    euler_solver_storage: std::sync::Mutex<Option<AndroidEulerSolverStorage>>,
-}
-
-#[cfg(all(gpu_wgpu, target_os = "android"))]
-struct AndroidEulerSolverStorage {
-    rows: [Vec<Fr>; 2],
-    wires: Option<Vec<Fr>>,
-}
-
-#[cfg(all(gpu_wgpu, target_os = "android"))]
-enum AndroidWitnessScalars<'a> {
-    Prepared([&'a mut [Fr]; 3], &'a [Fr]),
-    Wires(&'a solver::Plan, &'a mut [Fr]),
-    RecycledWires(&'a solver::Plan, &'a mut Vec<Fr>),
-}
-
-#[cfg(all(gpu_wgpu, target_os = "android"))]
-enum AndroidEulerRows<'a> {
-    Host([&'a [Fr]; 2]),
-    Recycled(&'a mut [Vec<Fr>; 2]),
-    Device {
-        z: &'a mut zopro_wgpu::G1Msm,
-        quotient: &'a mut zopro_wgpu::Quotient,
-        rows: usize,
-    },
-}
-
-#[cfg(all(gpu_wgpu, target_os = "android"))]
-struct AndroidEulerPools {
-    witness: rayon::ThreadPool,
-    quotient: rayon::ThreadPool,
-}
-
-#[cfg(all(gpu_wgpu, target_os = "android"))]
-fn android_euler_pools() -> Option<&'static AndroidEulerPools> {
-    static POOLS: std::sync::OnceLock<Option<AndroidEulerPools>> = std::sync::OnceLock::new();
-    POOLS.get_or_init(|| {
-        let spec = std::env::var("ZOPRO_ANDROID_EULER_POOLS").ok()?;
-        #[cfg(feature = "trace")]
-        eprintln!("ZOPRO_TRACE android-euler-pool-request {spec}");
-        let (witness, quotient) = spec.split_once('/')?;
-        let witness: usize = witness.parse().ok()?;
-        let quotient: usize = quotient.parse().ok()?;
-        if !(2..=7).contains(&witness) || !(1..=6).contains(&quotient) || witness + quotient > 8 {
-            return None;
-        }
-        let build = |name, threads| match rayon::ThreadPoolBuilder::new()
-            .num_threads(threads)
-            .thread_name(move |i| format!("za-{name}-{i}"))
-            .build()
-        {
-            Ok(pool) => Some(pool),
-            Err(error) => {
-                #[cfg(feature = "trace")]
-                eprintln!("ZOPRO_TRACE android-euler-pool-error {name} {error}");
-                let _ = error;
-                None
-            }
-        };
-        let pools = AndroidEulerPools {
-            witness: build("w", witness)?,
-            quotient: build("h", quotient)?,
-        };
-        #[cfg(feature = "trace")]
-        log::info!("ZOPRO_TRACE android-euler-pools witness={witness} quotient={quotient}");
-        Some(pools)
-    }).as_ref()
 }
 
 /// A separate pool for the final MSM's sort while the global pool evaluates
@@ -633,11 +554,7 @@ struct GpuBuilder {
 #[cfg(gpu_wgpu)]
 impl GpuBuilder {
     /// None with ZOPRO_GPU=0 or without a GPU usable here.
-    fn open(
-        plan: &fft::Plan,
-        _b2_points: usize,
-        #[cfg(target_os = "android")] euler_rows: Option<usize>,
-    ) -> Option<Self> {
+    fn open(plan: &fft::Plan, _b2_points: usize) -> Option<Self> {
         let wanted = std::env::var("ZOPRO_GPU").ok();
         if wanted.as_deref() == Some("0") {
             return None;
@@ -668,27 +585,17 @@ impl GpuBuilder {
         // (init_gpu); building on it is synchronous.
         #[cfg(target_arch = "wasm32")]
         let gpu = WEB_GPU.with(|device| device.borrow().clone())?;
-        let build_monomial = || {
-            let (roots, inverse_roots, forward, reverse) = plan.tables()?;
-            zopro_wgpu::Quotient::new(gpu.clone(), plan.size(), &roots, &inverse_roots, &forward, &reverse)
-                .ok().map(|(quotient, _)| quotient)
-        };
-        #[cfg(target_os = "android")]
-        let quotient = match euler_rows {
-            Some(active) if !cfg!(feature = "fullcheck") => {
-                let (roots, inverse_roots, _, _) = plan.compact_tables()?;
-                zopro_wgpu::Quotient::new_euler(gpu.clone(), plan.size(), &roots, &inverse_roots, active).ok()?
-            }
-            Some(active) => {
-                // The load-time full check also compares the original quotient.
-                let mut quotient = build_monomial()?;
-                quotient.prepare_euler_product(active).ok()?;
-                quotient
-            }
-            None => build_monomial()?,
-        };
-        #[cfg(not(target_os = "android"))]
-        let quotient = build_monomial()?;
+        let (roots, inverse_roots, forward, reverse) = plan.tables()?;
+        let quotient = zopro_wgpu::Quotient::new(
+            gpu.clone(),
+            plan.size(),
+            &roots,
+            &inverse_roots,
+            &forward,
+            &reverse,
+        )
+        .ok()?
+        .0;
         Some(Self {
             started,
             gpu,
@@ -713,33 +620,18 @@ impl GpuBuilder {
         Ok(cut)
     }
     fn finish(self) -> Gpu {
-        let [a, b, k, z] = self.g1.map(|msm| msm.map(std::sync::Mutex::new));
-        #[cfg(target_os = "android")]
-        let witness = match (a, b, k) {
-            (Some(a), Some(b), Some(k)) => Some([a, b, k]),
-            (None, None, None) => None,
-            _ => unreachable!("all witness queries use the same backend"),
-        };
+        let [a, b, k, z] = self
+            .g1
+            .map(|msm| std::sync::Mutex::new(msm.expect("every G1 vector uploaded")));
         trace("gpu-upload", self.started);
         Gpu {
-            #[cfg(not(target_os = "android"))]
-            a: a.expect("uploaded A query"),
-            #[cfg(not(target_os = "android"))]
-            b: b.expect("uploaded B query"),
-            #[cfg(not(target_os = "android"))]
-            k: k.expect("uploaded K query"),
-            #[cfg(target_os = "android")]
-            witness,
-            z: z.expect("uploaded H query"),
+            a,
+            b,
+            k,
+            z,
             b2: self.b2.map(std::sync::Mutex::new),
             b2_cut: self.b2_cut,
             quotient: std::sync::Mutex::new(self.quotient),
-            #[cfg(target_os = "android")]
-            euler_h_cpu: 0,
-            #[cfg(target_os = "android")]
-            euler_h_tiles: std::sync::Mutex::new(Vec::new()),
-            #[cfg(target_os = "android")]
-            euler_solver_storage: std::sync::Mutex::new(None),
         }
     }
 }
@@ -1702,18 +1594,10 @@ impl Key {
             let prepared = self.has_gpu()
                 && self.gpu_quotient
                 && can_prepare_large_iphone_schedule(self.domain)
-                && plan.prepare_bounded_poseidon();
-            #[cfg(all(
-                target_os = "android",
-                target_arch = "aarch64",
-                zopro_bounded_schedule,
-                zopro_sparse_poseidon
-            ))]
-            let prepared = self.domain >= 1 << 18
-                && std::env::var("ZOPRO_ANDROID_BOUNDED_POSEIDON").as_deref() == Ok("1")
-                && plan.prepare_bounded_poseidon();
+                && plan.prepare_ios_poseidon();
             #[cfg(not(all(
-                any(all(gpu, target_os = "ios"), target_os = "android"),
+                gpu,
+                target_os = "ios",
                 target_arch = "aarch64",
                 zopro_bounded_schedule,
                 zopro_sparse_poseidon
@@ -1887,11 +1771,7 @@ impl Key {
         let mut gpu = if basis_only {
             None
         } else {
-            GpuBuilder::open(
-                &plan, _b2_points,
-                #[cfg(gpu)] alternate_h.is_some(),
-                #[cfg(all(gpu_wgpu, target_os = "android"))] None,
-            )
+            GpuBuilder::open(&plan, _b2_points, #[cfg(gpu)] alternate_h.is_some())
         };
         #[cfg(not(gpu_any))]
         let mut gpu: Option<()> = None;
@@ -1970,8 +1850,6 @@ impl Key {
                             &b2_head,
                             lengths[0],
                             lengths[1],
-                            #[cfg(all(gpu_wgpu, target_os = "android"))]
-                            None,
                         );
                         #[cfg(target_arch = "wasm32")]
                         let verdict = {
@@ -2662,23 +2540,8 @@ impl Key {
             return Ok(out);
         }
         let c = c.ok_or("derived C requires a Metal quotient")?;
-        #[cfg(all(gpu_wgpu, target_os = "android"))]
-        if self.basis_only && public.is_none() {
-            return self.basis_parts(sa, sb, sk, a, b, c, omit_b);
-        }
-        #[cfg(all(gpu_wgpu, target_os = "android"))]
-        if let Some(gpu) = self.android_euler_cpu_witness_gpu(omit_b) {
-            return self.android_euler_cpu_witness(
-                gpu,
-                AndroidEulerRows::Host([&a, &b]),
-                AndroidWitnessScalars::Prepared([sa, sb, sk], public.expect("folded C public values")),
-                omit_b,
-            );
-        }
         #[cfg(all(gpu_wgpu, not(target_arch = "wasm32")))]
         if let Some(gpu) = &self.gpu {
-            #[cfg(target_os = "android")]
-            let euler = self.lagrange.as_ref().filter(|_| self.basis_only);
             let (sa, sb, sk) = (&*sa, &*sb, &*sk);
             // On a thread of their own: the quotient submitted to the GPU,
             // the MSMs whose scalars are out sorted and queued behind it
@@ -2694,43 +2557,28 @@ impl Key {
                 std::thread::scope(|scope| -> Result<_, String> {
                     let gpu_work = scope.spawn(move || -> Result<_, String> {
                         let started = crate::time::Instant::now();
-                        #[cfg(target_os = "android")]
-                        let [a_msm, b_msm, k_msm] = gpu.witness.as_ref().expect("uploaded witness queries");
-                        #[cfg(not(target_os = "android"))]
-                        let [a_msm, b_msm, k_msm] = [&gpu.a, &gpu.b, &gpu.k];
-                        let mut ma = a_msm.lock().unwrap();
-                        let mut mb = (!omit_b).then(|| b_msm.lock().unwrap());
-                        let mut mk = k_msm.lock().unwrap();
-                        let mut mz = gpu.z.lock().unwrap();
+                        let (mut ma, mut mb, mut mk, mut mz) = (
+                            gpu.a.lock().unwrap(),
+                            gpu.b.lock().unwrap(),
+                            gpu.k.lock().unwrap(),
+                            gpu.z.lock().unwrap(),
+                        );
                         // An MSM the GPU sorts is counted first, ahead of
                         // all else on the GPU's queue. When every G1 MSM is,
                         // the CPU's G2 MSM waits for no sort; when Z's is
                         // and the quotient is on the GPU too, Z's scalars
                         // never leave it: the GPU counts them from the
                         // quotient's output, ahead of the other MSMs.
-                        let queries = [
-                            Some((&mut *ma, sa)),
-                            mb.as_deref_mut().map(|msm| (msm, sb)),
-                            Some((&mut *mk, sk)),
-                        ];
-                        for (msm, scalars) in queries.into_iter().flatten() {
+                        for (msm, scalars) in [(&mut ma, sa), (&mut mb, sb), (&mut mk, sk)] {
                             if msm.sorts_on_gpu() {
                                 msm.count(scalars);
                             }
                         }
-                        let host_sorts = !(ma.sorts_on_gpu()
-                            && mb.as_ref().is_none_or(|msm| msm.sorts_on_gpu())
-                            && mk.sorts_on_gpu());
+                        let host_sorts =
+                            !(ma.sorts_on_gpu() && mb.sorts_on_gpu() && mk.sorts_on_gpu());
                         let mut quotient = self.gpu_quotient.then(|| gpu.quotient.lock().unwrap());
                         let z_on_gpu = mz.sorts_on_gpu() && quotient.is_some();
                         if let Some(q) = quotient.as_mut() {
-                            #[cfg(target_os = "android")]
-                            if euler.is_some() {
-                                q.start_euler(&a, &b, (!z_on_gpu).then_some(0))?;
-                            } else {
-                                q.start(&a, &b, &c);
-                            }
-                            #[cfg(not(target_os = "android"))]
                             q.start(&a, &b, &c);
                             if z_on_gpu {
                                 mz.count_from(q.output());
@@ -2740,9 +2588,7 @@ impl Key {
                         if !host_sorts {
                             sorted_tx = None;
                         }
-                        let pa = ma.start(sa);
-                        let pb = mb.as_mut().map(|msm| msm.start(sb));
-                        let pk = mk.start(sk);
+                        let (pa, pb, pk) = (ma.start(sa), mb.start(sb), mk.start(sk));
                         let mut b2 = gpu.b2.as_ref().map(|b2| b2.lock().unwrap());
                         let pb2 = b2.as_mut().map(|b2| b2.start(&sb[..cut]));
                         drop(sorted_tx);
@@ -2769,15 +2615,8 @@ impl Key {
                         drop(quotient);
                         let (ar, t) = ma.finish(pa)?;
                         gpu_trace("a", t.sort_ms, t.gpu_ms);
-                        let bs1 = if let Some((msm, pending)) = mb.as_mut().zip(pb) {
-                            let (point, timing) = msm.finish(pending)?;
-                            gpu_trace("b", timing.sort_ms, timing.gpu_ms);
-                            point
-                        } else {
-                            #[cfg(feature = "trace")]
-                            log::info!("ZOPRO_TRACE vulkan-omit-b1");
-                            G1Projective::IDENTITY
-                        };
+                        let (bs1, t) = mb.finish(pb)?;
+                        gpu_trace("b", t.sort_ms, t.gpu_ms);
                         let (kr, t) = mk.finish(pk)?;
                         gpu_trace("k", t.sort_ms, t.gpu_ms);
                         let gpu_b2 = match (b2.as_mut(), pb2) {
@@ -2794,17 +2633,7 @@ impl Key {
                     });
                     let _ = sorted_rx.recv();
                     let started = crate::time::Instant::now();
-                    let cpu_b2 = (cut < sb.len()).then(|| {
-                        let bases = self.cpu_b2(cut);
-                        let scalars = &sb[cut..];
-                        if omit_b && affine_msm() {
-                            let mut words: Vec<_> = scalars.iter().map(Fr::to_canonical).collect();
-                            return msm_affine::g2_query_exclusive(
-                                bases, &mut words, self.exclusive_g2_grouping,
-                            );
-                        }
-                        msm_g2(bases, scalars)
-                    });
+                    let cpu_b2 = (cut < sb.len()).then(|| msm_g2(self.cpu_b2(cut), &sb[cut..]));
                     trace("cpu-msm-b2", started);
                     Ok((gpu_work.join().expect("gpu work")?, cpu_b2))
                 })?;
@@ -2814,14 +2643,6 @@ impl Key {
                 (Some(gpu), None) => gpu,
                 (None, Some(cpu)) => cpu,
                 (None, None) => unreachable!("a G2 MSM"),
-            };
-            #[cfg(target_os = "android")]
-            let (kr, hz) = if let Some(euler) = euler {
-                let folded = euler.folded.as_ref().expect("prepared Euler query");
-                (kr + folded.public_term(public.expect("folded C public values")),
-                 euler.finish_product(hz))
-            } else {
-                (kr, hz)
             };
             let mut out = Vec::with_capacity(384);
             for p in [ar, bs1, kr, hz] {
@@ -3240,11 +3061,6 @@ impl Key {
     #[cfg(gpu_any)]
     fn cpu_points(&self) -> bool {
         let [a, b, k] = self.lengths;
-        #[cfg(all(gpu_wgpu, target_os = "android"))]
-        if self.basis_only {
-            return self.a.len() == a && self.b.len() == b && self.b2.len() == b
-                && self.lagrange.as_ref().is_some_and(|q| q.euler && q.folded.is_some());
-        }
         self.a.len() == a
             && self.b.len() == b
             && self.k.len() == k
@@ -3677,74 +3493,6 @@ impl Key {
         let wants_c = materialize_c && folded_c.is_none() && !derive_c;
         #[cfg(not(gpu))]
         let wants_c = materialize_c && !derive_c;
-        #[cfg(all(gpu_wgpu, target_os = "android"))]
-        let wants_c = wants_c && !(self.basis_only && self.has_gpu());
-        #[cfg(all(gpu_wgpu, target_os = "android"))]
-        if !wants_c && std::env::var("ZOPRO_ANDROID_EULER_RECYCLE_ROWS").as_deref() == Ok("1") {
-            if let Some(gpu) = self.android_euler_cpu_witness_gpu(omit_b) {
-                if let Ok(mut storage) = gpu.euler_solver_storage.try_lock() {
-                    let reused = storage.is_some();
-                    let mut workspace = storage.take().unwrap_or_else(|| {
-                        let row = || zero_frs(plan.n_constraints, plan.n_constraints);
-                        let (a, b) = rayon::join(row, row);
-                        AndroidEulerSolverStorage { rows: [a, b], wires: None }
-                    });
-                    let recycle_wires = std::env::var("ZOPRO_ANDROID_EULER_RECYCLE_WIRES").as_deref() == Ok("1");
-                    let wires = workspace.wires.take().filter(|_| recycle_wires);
-                    let wires_reused = wires.is_some();
-                    let solver::Solution { mut w, .. } = plan.solve_with_clean_euler_rows(
-                        &witness, self.domain, slots, &mut workspace.rows, wires,
-                    )?;
-                    trace("solve", started);
-                    #[cfg(feature = "trace")]
-                    log::info!("ZOPRO_TRACE vulkan-solver recycled evaluation rows reused={reused} wires={wires_reused}");
-                    let scalars = if recycle_wires {
-                        AndroidWitnessScalars::RecycledWires(plan, &mut w)
-                    } else {
-                        AndroidWitnessScalars::Wires(plan, &mut w)
-                    };
-                    let proof = self.android_euler_cpu_witness(
-                        gpu, AndroidEulerRows::Recycled(&mut workspace.rows), scalars, omit_b,
-                    )?;
-                    if recycle_wires {
-                        workspace.wires = Some(w);
-                    }
-                    *storage = Some(workspace);
-                    return Ok(proof);
-                }
-            }
-        }
-        #[cfg(all(gpu_wgpu, target_os = "android"))]
-        if !wants_c && std::env::var("ZOPRO_ANDROID_EULER_DIRECT_ROWS").as_deref() == Ok("1") {
-            if let Some(gpu) = self.android_euler_cpu_witness_gpu(omit_b) {
-                // Hold both workspaces in the same order as the ordinary
-                // quotient path until all GPU and CPU readers are done.
-                let mut z = gpu.z.lock().unwrap();
-                let mut quotient = gpu.quotient.lock().unwrap();
-                if quotient.has_mapped_euler_input() {
-                    // SAFETY: the mapping owns the two disjoint output rows.
-                    // All solver workers join before the callback returns.
-                    let solver::Solution { mut w, .. } = unsafe {
-                        quotient.write_euler_input(|rows, n| {
-                            plan.solve_with_vulkan_rows(&witness, self.domain, slots, rows, n)
-                        })?
-                    };
-                    trace("solve", started);
-                    #[cfg(feature = "trace")]
-                    log::info!("ZOPRO_TRACE vulkan-solver direct evaluation rows");
-                    return Ok(self.android_euler_cpu_witness(
-                        gpu,
-                        AndroidEulerRows::Device {
-                            z: &mut z,
-                            quotient: &mut quotient,
-                            rows: plan.n_constraints,
-                        },
-                        AndroidWitnessScalars::Wires(plan, &mut w),
-                        omit_b,
-                    )?);
-                }
-            }
-        }
         #[cfg(gpu)]
         let mut direct = if omit_b && materialize_c && self.gpu_quotient
             && can_prepare_large_iphone_schedule(self.domain)
@@ -3779,14 +3527,6 @@ impl Key {
             scope.release_unused(&mut w);
         }
         let started = trace("solve", started);
-        #[cfg(all(gpu_wgpu, target_os = "android"))]
-        if std::env::var("ZOPRO_ANDROID_EULER_EAGER_QUOTIENT").as_deref() == Ok("1") {
-            if let Some(gpu) = self.android_euler_cpu_witness_gpu(omit_b) {
-                return Ok(self.android_euler_cpu_witness(
-                    gpu, AndroidEulerRows::Host([&a, &b]), AndroidWitnessScalars::Wires(plan, &mut w), omit_b,
-                )?);
-            }
-        }
         use rayon::prelude::*;
         #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
         {
@@ -4380,10 +4120,6 @@ impl Key {
         if fast_ios_metal() {
             return true;
         }
-        #[cfg(all(gpu_wgpu, target_os = "android"))]
-        if std::env::var("ZOPRO_WGPU_RERANDOMIZED").as_deref() == Ok("1") {
-            return true;
-        }
         cfg!(all(gpu, target_os = "macos", target_arch = "aarch64"))
     }
 
@@ -4568,412 +4304,6 @@ impl Key {
         key.solver = Some(plan);
         Ok(key)
     }
-
-    /// Upload a validated replacement image's folded queries. Its mapped
-    /// CPU basis remains the fallback if the Vulkan device cannot prove.
-    #[cfg(all(gpu_wgpu, target_os = "android"))]
-    #[doc(hidden)]
-    pub fn enable_android_euler_vulkan(&mut self) -> Result<(), String> {
-        if !self.basis_only || self.has_gpu()
-            || std::env::var("ZOPRO_GPU_QUOTIENT").as_deref() == Ok("0")
-        {
-            return Err("Vulkan Euler requires an unused Euler basis".into());
-        }
-        let plan = self.solver.as_ref().ok_or("no prepared solver")?;
-        let queries = self.lagrange.as_ref().filter(|q| q.euler).ok_or("no Euler queries")?;
-        let folded = queries.folded.as_ref().ok_or("no folded Euler query")?;
-        let active = plan.n_constraints;
-        #[cfg(target_arch = "aarch64")]
-        if std::env::var("ZOPRO_ANDROID_EULER_PREPARED_EQUAL").as_deref() == Ok("1") {
-            let started = crate::time::Instant::now();
-            let estimate = plan.preparation_peak();
-            self.equal_witness = preparation::Reservation::acquire(self.domain, estimate)
-                .and_then(|reservation| {
-                    let groups = plan.equal_wire_groups();
-                    let mut prepared = msm_affine::PreparedEqualWitness::new(
-                        &self.a, &self.b, &self.b2, &plan.a_indices, &plan.b_indices, &groups, plan.value_count(),
-                    )?;
-                    let indices = plan.private_value_indices(&folded.slots);
-                    prepared.prepare_k(&folded.private, &indices, &groups, plan.value_count(), true);
-                    prepared.reservation = Some(reservation);
-                    Some(prepared)
-                });
-            #[cfg(feature = "trace")]
-            log::info!("ZOPRO_TRACE android-equal-witness loaded={}", self.equal_witness.is_some());
-            trace("android-prepare-equal-witness", started);
-        }
-        let mut builder = GpuBuilder::open(&self.plan, self.b2.len(), Some(active))
-            .ok_or("no Vulkan GPU for the Euler quotient")?;
-        let cpu_share = std::env::var("ZOPRO_ANDROID_EULER_CPU_H_SHARE").ok()
-            .and_then(|value| value.parse::<f64>().ok())
-            .filter(|share| (0.0..=0.5).contains(share))
-            .unwrap_or(0.0);
-        let h_cpu = (active as f64 * cpu_share) as usize;
-        let h_gpu = active - h_cpu;
-        let cpu_witness = std::env::var("ZOPRO_ANDROID_EULER_CPU_KEYS").as_deref() == Ok("1");
-        let a_head = &self.a[..self.a.len().min(selftest::HEAD)];
-        let mut probe = if cpu_witness {
-            Some(zopro_wgpu::G1Msm::new(builder.gpu.clone(), a_head)?.0)
-        } else {
-            for (index, bases) in [&self.a[..], &self.b[..], &folded.private[..]].into_iter().enumerate() {
-                builder.g1(index, bases)?;
-            }
-            if h_cpu == 0 {
-                builder.g2(&self.b2)?;
-            }
-            None
-        };
-        let tiles = std::env::var("ZOPRO_ANDROID_EULER_H_TILES").ok()
-            .and_then(|value| value.parse::<usize>().ok())
-            .filter(|&tiles| (2..=8).contains(&tiles) && h_cpu > 0 && h_gpu / tiles >= 1 << 16)
-            .unwrap_or(1);
-        let mut extra_tiles = Vec::with_capacity(tiles - 1);
-        for tile in 0..tiles {
-            let from = h_gpu * tile / tiles;
-            let to = h_gpu * (tile + 1) / tiles;
-            let msm = zopro_wgpu::G1Msm::new_android_euler(builder.gpu.clone(), &queries.product[from..to])?.0;
-            if tiles > 1 && !msm.sorts_on_gpu() {
-                return Err("Vulkan Euler tiles require device sorting".into());
-            }
-            if tile == 0 {
-                builder.g1[3] = Some(msm);
-            } else {
-                extra_tiles.push((from, msm));
-            }
-        }
-        #[cfg(feature = "trace")]
-        if tiles > 1 {
-            log::info!("ZOPRO_TRACE vulkan-euler-h key tiles={tiles} entries={h_gpu}");
-        }
-        #[cfg(feature = "trace")]
-        if cpu_witness {
-            log::info!("ZOPRO_TRACE vulkan-euler CPU witness queries");
-        }
-        if std::env::var("ZOPRO_VULKAN_SHARD_REPAIR").as_deref() == Ok("1") {
-            let bases = [G1Affine::GENERATOR; 64];
-            let scalars = [Fr::from(5u64); 64];
-            let mut probe = zopro_wgpu::G1Msm::new(builder.gpu.clone(), &bases)?.0;
-            let expected = G1Affine::GENERATOR * Fr::from(320u64);
-            if probe.msm(&scalars)?.0 != expected {
-                return Err("Vulkan G1 shard repair failed its repeated-point check".into());
-            }
-            #[cfg(feature = "trace")]
-            log::info!("ZOPRO_TRACE vulkan-shard-repair repeated-point check passed");
-        }
-        if std::env::var("ZOPRO_ANDROID_VULKAN_RESIDENT_REPAIR_CHECK").as_deref() == Ok("1") {
-            let size = 1 << 18;
-            let bases: Vec<_> = (0..size)
-                .map(|i| if i % 11 == 0 { G1Affine::IDENTITY } else { G1Affine::GENERATOR })
-                .collect();
-            let scalars: Vec<_> = (0..size)
-                .map(|i| if i % 7 == 0 { -Fr::from(5u64) } else { Fr::from(5u64) })
-                .collect();
-            let expected: Fr = scalars.iter().enumerate()
-                .filter(|(i, _)| i % 11 != 0)
-                .fold(Fr::ZERO, |sum, (_, value)| sum + *value);
-            let mut probe = zopro_wgpu::G1Msm::new_android_euler(builder.gpu.clone(), &bases)?.0;
-            if probe.msm(&scalars)?.0 != G1Affine::GENERATOR * expected {
-                return Err("Vulkan resident shard repair failed its signed repeated-point check".into());
-            }
-            #[cfg(feature = "trace")]
-            log::info!("ZOPRO_TRACE vulkan resident shard repair repeated-point check passed");
-        }
-        let mut gpu = builder.finish();
-        gpu.euler_h_cpu = h_cpu;
-        *gpu.euler_h_tiles.get_mut().unwrap() = extra_tiles;
-        let verdict = selftest::gpu(
-            &mut gpu, &self.plan, a_head, &self.b2[..self.b2.len().min(selftest::HEAD)],
-            if cpu_witness { a_head.len() } else { self.a.len() }, self.b.len(), probe.as_mut(),
-        );
-        if !verdict.msm || !verdict.quotient {
-            return Err("Vulkan Euler GPU self-test failed".into());
-        }
-        self.gpu = Some(GpuHold(std::sync::Arc::new(gpu)));
-        self.gpu_quotient = true;
-        #[cfg(feature = "trace")]
-        log::info!("ZOPRO_TRACE vulkan-euler-product rows={active}");
-        Ok(())
-    }
-
-    #[cfg(all(gpu_wgpu, target_os = "android"))]
-    fn android_euler_cpu_witness_gpu(&self, omit_b: bool) -> Option<&Gpu> {
-        self.gpu.as_deref().filter(|gpu| {
-            self.basis_only
-                && (gpu.witness.is_none() || gpu.euler_h_cpu > 0
-                    || (gpu.b2.is_none() && omit_b && affine_msm()
-                        && std::env::var("ZOPRO_ANDROID_EULER_CPU_WITNESS").as_deref() == Ok("1")))
-        })
-    }
-
-    #[cfg(all(gpu_wgpu, target_os = "android"))]
-    fn android_euler_cpu_witness(
-        &self,
-        gpu: &Gpu,
-        rows: AndroidEulerRows<'_>,
-        scalars: AndroidWitnessScalars<'_>,
-        omit_b: bool,
-    ) -> Result<Vec<u8>, String> {
-        use rayon::prelude::*;
-
-        let queries = self.lagrange.as_ref().expect("Euler basis");
-        let folded = queries.folded.as_ref().expect("folded Euler query");
-        let started = crate::time::Instant::now();
-        let pools = android_euler_pools();
-        let (hz, ar, bs1, kr, bs2) = std::thread::scope(|scope| {
-            let quotient_msm = scope.spawn(move || {
-                let started = crate::time::Instant::now();
-                let mut owned_z;
-                let mut owned_quotient;
-                let mut recycled = None;
-                let (z, quotient, len, host_rows) = match rows {
-                    AndroidEulerRows::Host([a, b]) => {
-                        owned_z = gpu.z.lock().unwrap();
-                        owned_quotient = gpu.quotient.lock().unwrap();
-                        (&mut *owned_z, &mut *owned_quotient, a.len(), Some([a, b]))
-                    }
-                    AndroidEulerRows::Recycled(rows) => {
-                        owned_z = gpu.z.lock().unwrap();
-                        owned_quotient = gpu.quotient.lock().unwrap();
-                        let len = rows[0].len();
-                        recycled = Some(rows);
-                        (&mut *owned_z, &mut *owned_quotient, len, None)
-                    }
-                    AndroidEulerRows::Device { z, quotient, rows } => (z, quotient, rows, None),
-                };
-                let device_sort = z.sorts_on_gpu();
-                let host_start = len - gpu.euler_h_cpu;
-                let download_from = if device_sort {
-                    (gpu.euler_h_cpu != 0).then_some(host_start)
-                } else {
-                    Some(0)
-                };
-                let host_rows = host_rows.or_else(|| recycled.as_ref().map(|rows| {
-                    [rows[0].as_slice(), rows[1].as_slice()]
-                }));
-                if let Some([a, b]) = host_rows {
-                    #[cfg(feature = "trace")]
-                    if std::env::var("ZOPRO_ANDROID_EULER_ROW_PROFILE").as_deref() == Ok("1") {
-                        android_euler_row_profile::trace(a, b);
-                    }
-                    quotient.start_euler(a, b, download_from)?;
-                } else {
-                    quotient.start_prepared_euler(download_from);
-                }
-                let mut locked_tiles = gpu.euler_h_tiles.lock().unwrap();
-                let tiles = locked_tiles.as_mut_slice();
-                if device_sort {
-                    if tiles.is_empty() && std::env::var("ZOPRO_ANDROID_EULER_DIRECT_SORT").as_deref() == Ok("1") {
-                        z.count_from_exclusive(quotient.output());
-                    } else {
-                        z.count_from(quotient.output());
-                    }
-                    for (from, tile) in tiles.iter_mut() {
-                        tile.count_from_index(quotient.output(), *from);
-                    }
-                }
-                if let Some([a, b]) = recycled {
-                    // Both mapped upload and Queue::write_buffer copy the
-                    // input before returning. The GPU now owns its copy.
-                    let clear = |row: &mut Vec<Fr>| {
-                        row.fill(Fr::ZERO);
-                        std::hint::black_box(row.as_slice());
-                    };
-                    rayon::join(|| clear(a), || clear(b));
-                }
-                let mut finish_gpu = |z: &mut zopro_wgpu::G1Msm, pending| {
-                    if tiles.is_empty() {
-                        return z.finish(pending);
-                    }
-                    let tile_started = crate::time::Instant::now();
-                    let queued = tiles.iter_mut()
-                        .map(|(_, tile)| tile.start_counted()).collect::<Vec<_>>();
-                    let (mut result, mut timing) = z.finish(pending)?;
-                    for ((_, tile), pending) in tiles.iter_mut().zip(queued) {
-                        let (sum, stats) = tile.finish(pending)?;
-                        result += sum;
-                        timing.sort_ms += stats.sort_ms;
-                    }
-                    timing.gpu_ms = tile_started.elapsed().as_secs_f64() * 1000.0;
-                    Ok::<_, String>((result, timing))
-                };
-                let host_h = |scalars: &mut [Fr]| {
-                    let started = crate::time::Instant::now();
-                    let bases = &queries.product[host_start..len];
-                    let mut work = || {
-                        #[cfg(target_arch = "aarch64")]
-                        return msm_affine::android_euler_h(bases, scalars);
-                        #[cfg(not(target_arch = "aarch64"))]
-                        msm_affine::msm_in_place(bases, scalars)
-                    };
-                    let result = match pools {
-                        Some(pools) => pools.quotient.install(work),
-                        None => work(),
-                    };
-                    trace("vulkan-cpu-msm-h", started);
-                    result
-                };
-                let concurrent_readback = device_sort && download_from.is_some()
-                    && std::env::var("ZOPRO_ANDROID_EULER_OVERLAP_READBACK").as_deref() == Ok("1");
-                let ((hz, timing), host_h) = if concurrent_readback {
-                    // The quotient and histogram each own a staging buffer.
-                    // Read the CPU tail as the GPU proof thread waits for its
-                    // histogram, then let both sides compute the product MSM.
-                    let z = &mut *z;
-                    std::thread::scope(|scope| {
-                        let device = scope.spawn(move || {
-                            let pending = z.start_counted();
-                            finish_gpu(z, pending)
-                        });
-                        let mut scalars = quotient.finish()?;
-                        let host = host_h(&mut scalars);
-                        let gpu = device.join().expect("GPU Euler product")?;
-                        Ok::<_, String>((gpu, host))
-                    })?
-                } else {
-                    let mut scalars = if download_from.is_some() { quotient.finish()? } else { Vec::new() };
-                    let gpu_readback = if device_sort { 0 } else { host_start };
-                    let (device_scalars, cpu_scalars) = scalars.split_at_mut(gpu_readback);
-                    std::thread::scope(|scope| {
-                        let host = (!cpu_scalars.is_empty()).then(|| scope.spawn(|| host_h(cpu_scalars)));
-                        let pending = if device_sort {
-                            z.start_counted()
-                        } else {
-                            let z = &mut *z;
-                            sort_pool(false).install(|| z.start(device_scalars))
-                        };
-                        let result = finish_gpu(z, pending)?;
-                        let host = host.map_or(G1Projective::IDENTITY, |work| work.join().expect("CPU Euler product"));
-                        Ok::<_, String>((result, host))
-                    })?
-                };
-                quotient.finish_device_profile()?;
-                gpu_trace("z", timing.sort_ms, timing.gpu_ms);
-                trace("vulkan-euler-h", started);
-                #[cfg(feature = "trace")]
-                if log::log_enabled!(log::Level::Info)
-                    && std::env::var("ZOPRO_WGPU_PROFILE").as_deref() == Ok("1")
-                {
-                    log::info!("ZOPRO_TRACE vulkan-euler-device-profile\n{}", zopro_wgpu::profile::report());
-                }
-                Ok::<_, String>(hz + host_h)
-            });
-            let witness_work = |scalars: AndroidWitnessScalars<'_>| {
-                // This scope keeps the extracted buffers alive while B2 uses them.
-                let mut extracted = (Vec::new(), Vec::new());
-                std::thread::scope(|witness_scope| {
-                    let ([sa, sb, sk], public) = match scalars {
-                        AndroidWitnessScalars::Prepared(scalars, public) => (scalars, public),
-                        AndroidWitnessScalars::Wires(plan, wires) => {
-                            let started = crate::time::Instant::now();
-                            extracted = rayon::join(
-                                || plan.a_indices.par_iter().map(|&index| wires[index as usize]).collect(),
-                                || plan.b_indices.par_iter().map(|&index| wires[index as usize]).collect(),
-                            );
-                            trace("extract-scalars-overlap", started);
-                            let (public, private) = wires.split_at_mut(plan.n_public);
-                            ([extracted.0.as_mut_slice(), extracted.1.as_mut_slice(), private], &*public)
-                        }
-                        AndroidWitnessScalars::RecycledWires(..) => unreachable!("borrow recycled wires first"),
-                    };
-                    let bs1 = if omit_b { G1Projective::IDENTITY } else { msm_g1(&self.b, sb) };
-                    let serial = cfg!(target_arch = "aarch64")
-                        && std::env::var("ZOPRO_ANDROID_EULER_SERIAL_PREP").as_deref() == Ok("1");
-                    // Admit B2 before either G1 query needs compaction scratch.
-                    // Each preparation returns its scratch credit before the next.
-                    #[cfg(target_arch = "aarch64")]
-                    let prepared_b2 = (serial && self.exclusive_g2_grouping).then(|| {
-                        self.equal_witness.as_ref().and_then(|plan| plan.android_b2(&self.b2, sb))
-                            .or_else(|| msm_affine::prepare_android_query(&self.b2, sb))
-                    }).flatten();
-                    let b2 = move || {
-                        let started = crate::time::Instant::now();
-                        let raw = || msm_affine::g2_query_exclusive(
-                            &self.b2, msm_affine::canonical_exclusive(sb), self.exclusive_g2_grouping,
-                        );
-                        #[cfg(target_arch = "aarch64")]
-                        let point = prepared_b2.map_or_else(raw, msm_affine::android_prepared_g2);
-                        #[cfg(not(target_arch = "aarch64"))]
-                        let point = raw();
-                        trace("cpu-msm-b2", started);
-                        point
-                    };
-                    let (early_b2, b2) = if serial && std::env::var("ZOPRO_ANDROID_EULER_EARLY_G2").as_deref() == Ok("1") {
-                        let work = move || match pools {
-                            Some(pools) => pools.witness.install(b2),
-                            None => b2(),
-                        };
-                        (Some(witness_scope.spawn(work)), None)
-                    } else {
-                        (None, Some(b2))
-                    };
-                    #[cfg(target_arch = "aarch64")]
-                    let (prepared_a, prepared_k) = if serial {
-                        let a = self.equal_witness.as_ref().and_then(|plan| plan.android_a(&self.a, sa))
-                            .or_else(|| msm_affine::prepare_android_query(&self.a, sa));
-                        let k = self.equal_witness.as_ref().and_then(|plan| plan.android_folded_k(&folded.private, sk))
-                            .or_else(|| msm_affine::prepare_android_query(&folded.private, sk));
-                        (a, k)
-                    } else {
-                        (None, None)
-                    };
-                    let a_and_k = || rayon::join(
-                        || {
-                            let started = crate::time::Instant::now();
-                            #[cfg(target_arch = "aarch64")]
-                            let point = prepared_a.map_or_else(
-                                || msm_affine::msm_in_place(&self.a, sa),
-                                |(points, scalars, _charge)| msm_affine::msm_raw(&points, &scalars),
-                            );
-                            #[cfg(not(target_arch = "aarch64"))]
-                            let point = msm_affine::msm_in_place(&self.a, sa);
-                            trace("vulkan-cpu-msm-a", started);
-                            point
-                        },
-                        || {
-                            let started = crate::time::Instant::now();
-                            #[cfg(target_arch = "aarch64")]
-                            let point = prepared_k.map_or_else(
-                                || msm_affine::msm_in_place(&folded.private, sk),
-                                |(points, scalars, _charge)| msm_affine::msm_raw(&points, &scalars),
-                            );
-                            #[cfg(not(target_arch = "aarch64"))]
-                            let point = msm_affine::msm_in_place(&folded.private, sk);
-                            trace("vulkan-cpu-msm-k", started);
-                            point
-                        },
-                    );
-                    let ((ar, kr), bs2) = match early_b2 {
-                        Some(work) => (a_and_k(), work.join().expect("prepared CPU G2 query")),
-                        None => rayon::join(a_and_k, b2.expect("CPU G2 query")),
-                    };
-                    let kr = kr + folded.public_term(public);
-                    (ar, bs1, kr, bs2)
-                })
-            };
-            let work = || match scalars {
-                AndroidWitnessScalars::RecycledWires(plan, wires) => {
-                    let values = witness_work(AndroidWitnessScalars::Wires(plan, wires));
-                    plan.clear_euler_wires(wires);
-                    values
-                }
-                other => witness_work(other),
-            };
-            let (ar, bs1, kr, bs2) = match pools {
-                Some(pools) => pools.witness.install(work),
-                None => work(),
-            };
-            let hz = quotient_msm.join().expect("Euler quotient GPU work")?;
-            Ok::<_, String>((hz, ar, bs1, kr, bs2))
-        })?;
-        trace("vulkan-euler-cpu-witness", started);
-        let mut out = Vec::with_capacity(384);
-        for point in [ar, bs1, kr, queries.finish_product(hz)] {
-            output_g1(&mut out, point);
-        }
-        output_g2(&mut out, bs2);
-        Ok(out)
-    }
-
     fn basis_parts(
         &self,
         sa: &mut [Fr],

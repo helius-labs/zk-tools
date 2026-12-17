@@ -11,7 +11,7 @@ use crate::msm::{BatchAdd, BatchInverse};
 use rayon::prelude::*;
 use zopro_bn254::{Affine, CurveConfig, Field, Fq, Fr, Projective};
 pub(super) mod borrowed_pending;
-#[cfg(all(any(target_os = "macos", target_os = "android"), target_arch = "aarch64"))]
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod borrowed_scalar;
 mod grouping;
 mod grouping_cost;
@@ -422,7 +422,7 @@ pub(super) fn group_for_metal(
     bases: &[zopro_bn254::G1Affine],
     scalars: &[Fr],
     small_queries: bool,
-) -> Option<CompactedQuery<zopro_bn254::G1Config>> {
+) -> Option<CompactedMetalQuery<zopro_bn254::G1Config>> {
     let min = if small_queries { 1 << 14 } else { 1 << 16 };
     if bases.len() != scalars.len() || bases.len() < min {
         return None;
@@ -431,45 +431,33 @@ pub(super) fn group_for_metal(
     if groups.values.is_empty() {
         return None;
     }
-    Some(compact_point_groups(bases, groups))
+    Some(compact_metal_groups(bases, groups))
 }
 
 #[cfg(gpu)]
 pub(super) fn compact_phone_g2(
     bases: &[zopro_bn254::G2Affine],
     scalars: &[Fr],
-) -> Option<CompactedQuery<zopro_bn254::G2Config>> {
+) -> Option<CompactedMetalQuery<zopro_bn254::G2Config>> {
     if bases.len() != scalars.len() || bases.len() < (1 << 16) {
         return None;
     }
     let groups = group_witness_for::<zopro_bn254::G2Config>(scalars)?;
-    (groups.values.len() <= bases.len() / 4).then(|| compact_point_groups(bases, groups))
+    (groups.values.len() <= bases.len() / 4).then(|| compact_metal_groups(bases, groups))
 }
 
-#[cfg(any(gpu, all(gpu_wgpu, target_os = "android", target_arch = "aarch64")))]
-type CompactedQuery<C> = (
+#[cfg(gpu)]
+type CompactedMetalQuery<C> = (
     Vec<Affine<C>>,
     Vec<[u64; 4]>,
     crate::preparation::Reservation,
 );
 
-#[cfg(any(gpu, all(gpu_wgpu, target_os = "android", target_arch = "aarch64")))]
-fn compact_point_groups<C: CurveConfig>(
+#[cfg(gpu)]
+fn compact_metal_groups<C: CurveConfig>(
     bases: &[Affine<C>],
     groups: ScalarGroups,
-) -> CompactedQuery<C>
-where
-    C::Base: BatchInverse,
-{
-    compact_point_groups_with_sums(bases, groups, None)
-}
-
-#[cfg(any(gpu, all(gpu_wgpu, target_os = "android", target_arch = "aarch64")))]
-fn compact_point_groups_with_sums<C: CurveConfig>(
-    bases: &[Affine<C>],
-    groups: ScalarGroups,
-    sums: Option<&[Affine<C>]>,
-) -> CompactedQuery<C>
+) -> CompactedMetalQuery<C>
 where
     C::Base: BatchInverse,
 {
@@ -481,13 +469,10 @@ where
         _reservation: reservation,
         ..
     } = groups;
-    let points = match sums {
-        Some(sums) => crate::msm::group_affine_prepared(bases, sums, &order, &starts, &counts),
-        None => crate::msm::group_affine(bases, &order, &starts, &counts),
-    };
+    let points = crate::msm::group_affine(bases, &order, &starts, &counts);
     drop((order, starts, counts));
     // Release compaction scratch credit before the other queries start.
-    #[cfg(any(target_os = "ios", all(any(target_os = "macos", target_os = "android"), target_arch = "aarch64")))]
+    #[cfg(any(target_os = "ios", all(target_os = "macos", target_arch = "aarch64")))]
     let reservation = {
         use crate::preparation::allocation_bytes;
         let retained = allocation_bytes(&points)
@@ -496,49 +481,6 @@ where
         reservation.retain(retained)
     };
     (points, values, reservation)
-}
-
-#[cfg(all(gpu_wgpu, target_os = "android", target_arch = "aarch64"))]
-pub(super) fn prepare_android_query<C: CurveConfig>(
-    bases: &[Affine<C>],
-    scalars: &[Fr],
-) -> Option<CompactedQuery<C>>
-where
-    C::Base: BatchInverse,
-{
-    assert_eq!(bases.len(), scalars.len());
-    let groups = group_witness_for::<C>(scalars)?;
-    let started = crate::time::Instant::now();
-    let compacted = compact_point_groups(bases, groups);
-    #[cfg(feature = "trace")]
-    log::info!("ZOPRO_TRACE android-prepared-query entries={} classes={}", bases.len(), compacted.0.len());
-    crate::trace("android-compact-query", started);
-    Some(compacted)
-}
-
-#[cfg(all(gpu_wgpu, target_os = "android", target_arch = "aarch64"))]
-pub(super) fn android_prepared_g2(
-    (points, mut scalars, _reservation): CompactedQuery<zopro_bn254::G2Config>,
-) -> zopro_bn254::G2Projective {
-    if points.len() >= 1024 && std::env::var("ZOPRO_ANDROID_G2_ENDOMORPHISM").as_deref() == Ok("1") {
-        g2_phi::hb_raw(&points, &mut scalars, 14, 2)
-    } else {
-        msm_raw(&points, &scalars)
-    }
-}
-
-#[cfg(all(gpu_wgpu, target_os = "android", target_arch = "aarch64"))]
-pub(super) fn android_euler_h(bases: &[zopro_bn254::G1Affine], scalars: &mut [Fr]) -> zopro_bn254::G1Projective {
-    if bases.len() >= 1 << 16 && std::env::var("ZOPRO_ANDROID_EULER_H_GLV").as_deref() == Ok("1") {
-        if std::env::var("ZOPRO_ANDROID_H_GLV_MONTGOMERY").as_deref() == Ok("1") {
-            let short = encode_exclusive(scalars, |s| g2_phi::phi_split(s.0));
-            let sum = g2_phi::quotient_g1_msm(bases, short);
-            return sum.mul(&Fr::from_montgomery([1, 0, 0, 0]));
-        }
-        let short = encode_exclusive(scalars, |s| g2_phi::phi_split(s.to_canonical()));
-        return g2_phi::quotient_g1_msm(bases, short);
-    }
-    msm_in_place(bases, scalars)
 }
 
 fn msm_grouped_prepared<C: CurveConfig>(
@@ -926,12 +868,6 @@ where
     if borrowed_scalar::enabled() {
         let mut state = borrowed_scalar::Borrowed::new(width, size);
         state.feed(bases, digits);
-        return state.inner;
-    }
-    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
-    if borrowed_scalar::enabled() {
-        let mut state = borrowed_scalar::Borrowed::new(width, size);
-        state.feed_pairs(bases.iter().zip(digits), true);
         return state.inner;
     }
     if crate::simd::cpu_option("ZOPRO_CPU_MASKED_SIGN") {
@@ -1509,8 +1445,6 @@ impl EqualLayout {
             scalars.push(input[index as usize]);
             sources.push(index);
         }
-        #[cfg(all(gpu_wgpu, target_os = "android", target_arch = "aarch64", feature = "trace"))]
-        log::info!("ZOPRO_TRACE android-equal-witness selected={} original={}", scalars.len(), self.n);
         if scalars.len() == self.n {
             return None;
         }
@@ -1683,47 +1617,6 @@ impl PreparedEqualWitness {
         }
         msm_in_place(bases, scalars)
     }
-    #[cfg(all(gpu_wgpu, target_os = "android", target_arch = "aarch64"))]
-    fn android_compact<C: CurveConfig>(
-        bases: &[Affine<C>],
-        scalars: &[Fr],
-        layout: &EqualLayout,
-        sums: &[Affine<C>],
-    ) -> Option<CompactedQuery<C>>
-    where
-        C::Base: BatchInverse,
-    {
-        let started = crate::time::Instant::now();
-        let grouped = layout.source_groups(scalars)?;
-        let compacted = compact_point_groups_with_sums(bases, grouped, Some(sums));
-        crate::trace("android-compact-prepared-query", started);
-        Some(compacted)
-    }
-
-    #[cfg(all(gpu_wgpu, target_os = "android", target_arch = "aarch64"))]
-    pub(super) fn android_a(
-        &self, bases: &[zopro_bn254::G1Affine], scalars: &[Fr],
-    ) -> Option<CompactedQuery<zopro_bn254::G1Config>> {
-        let (layout, sums) = self.a.as_ref()?;
-        Self::android_compact(bases, scalars, layout, sums)
-    }
-
-    #[cfg(all(gpu_wgpu, target_os = "android", target_arch = "aarch64"))]
-    pub(super) fn android_b2(
-        &self, bases: &[zopro_bn254::G2Affine], scalars: &[Fr],
-    ) -> Option<CompactedQuery<zopro_bn254::G2Config>> {
-        let (layout, _, sums) = self.b.as_ref()?;
-        Self::android_compact(bases, scalars, layout, sums)
-    }
-
-    #[cfg(all(gpu_wgpu, target_os = "android", target_arch = "aarch64"))]
-    pub(super) fn android_folded_k(
-        &self, bases: &[zopro_bn254::G1Affine], scalars: &[Fr],
-    ) -> Option<CompactedQuery<zopro_bn254::G1Config>> {
-        let (true, (layout, sums)) = self.k.as_ref()? else { return None };
-        Self::android_compact(bases, scalars, layout, sums)
-    }
-
     pub(super) fn msms_b(
         &self,
         bases: &[zopro_bn254::G1Affine],
@@ -2326,7 +2219,6 @@ mod deferred_window_reference_tests {
 
 #[cfg(any(
     all(target_os = "macos", target_arch = "aarch64"),
-    all(target_os = "android", target_arch = "aarch64"),
     all(
         zopro_g2_horner_buckets,
         target_arch = "x86_64",
@@ -2432,25 +2324,6 @@ pub(super) fn g2_query_exclusive(
     let groups = (grouping && crate::simd::cpu_option("ZOPRO_CPU_DEDUP"))
         .then(|| grouping::groups_with_diversity_check::<zopro_bn254::G2Config>(words))
         .flatten();
-    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
-    if bases.len() >= 1 << 16
-        && std::env::var("ZOPRO_ANDROID_G2_ENDOMORPHISM").as_deref() == Ok("1")
-    {
-        let (bits, partitions) = (14, 2);
-        return match groups {
-            Some(mut groups) => {
-                let points = crate::msm::group_affine(bases, &groups.order, &groups.starts, &groups.counts);
-                #[cfg(feature = "trace")]
-                log::info!("ZOPRO_TRACE android-g2-endomorphism entries={} classes={}", bases.len(), points.len());
-                g2_phi::hb_raw(&points, &mut groups.values, bits, partitions)
-            }
-            None => {
-                #[cfg(feature = "trace")]
-                log::info!("ZOPRO_TRACE android-g2-endomorphism entries={}", bases.len());
-                g2_phi::hb_raw(bases, words, bits, partitions)
-            }
-        };
-    }
     g2_exclusive_with_groups(bases, groups, || words, false)
 }
 
