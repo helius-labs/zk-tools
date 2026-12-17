@@ -1024,6 +1024,7 @@ impl Points<'_> {
 
 /// A caller-owned Rayon pool for canonical witness and FFT preparation.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[doc(hidden)]
 pub use rayon::ThreadPool as FrontendThreadPool;
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -4107,6 +4108,7 @@ impl Key {
 impl Key {
     /// Fuse inverse, Euler-weight and forward work within native CPU FFT leaves.
     /// Disabled by default. Portable and other quotient routes keep their ordinary path.
+    #[doc(hidden)]
     pub fn set_euler_fft_leaf_fusion(&mut self, enabled: bool) {
         self.plan.set_euler_fft_leaf_fusion(enabled);
     }
@@ -4384,6 +4386,7 @@ impl Key {
     /// folded packed Euler product to this pool on native IFMA builds. The
     /// caller allocates its temporary output before dispatch. Passing `None`
     /// restores execution in the current pool.
+    #[doc(hidden)]
     pub fn set_frontend_pool(&mut self, pool: Option<std::sync::Arc<FrontendThreadPool>>) {
         self.frontend_pool = pool;
     }
@@ -4391,6 +4394,7 @@ impl Key {
     /// Allow the final windows of an owned, grouped G2 query to use the
     /// attached frontend pool. Dispatch requires a smaller pool and sufficient
     /// additional proof workspace. Disabled by default.
+    #[doc(hidden)]
     pub fn set_grouped_g2_on_frontend(&mut self, enabled: bool) {
         self.grouped_g2_on_frontend = enabled;
     }
@@ -4398,6 +4402,7 @@ impl Key {
     /// Run the native fused K/H path's G1 A query directly on the attached
     /// frontend pool when it is smaller and extra scratch is admitted.
     /// Disabled by default.
+    #[doc(hidden)]
     pub fn set_raw_g1_a_on_frontend(&mut self, enabled: bool) {
         self.raw_g1_a_on_frontend = enabled;
     }
@@ -4405,6 +4410,7 @@ impl Key {
     /// Attach a caller-owned pool on disjoint cores for the small exclusive G2 query.
     /// With quotient overlap enabled, G2 starts once the canonical scalars are ready.
     /// The prover reserves scratch for each request before dispatching.
+    #[doc(hidden)]
     pub fn set_exclusive_g2_pool(
         &mut self,
         pool: Option<std::sync::Arc<FrontendThreadPool>>,
@@ -4448,11 +4454,13 @@ impl Key {
     }
 
     /// Set a caller-owned CPU solver pool independently of the frontend.
+    #[doc(hidden)]
     pub fn set_solver_pool(&mut self, pool: Option<std::sync::Arc<FrontendThreadPool>>) {
         self.solver_pool = pool;
     }
 
     /// Reduce eligible grouped query points in parallel tiles under the CPU scratch budget.
+    #[doc(hidden)]
     pub fn set_grouped_point_tiling(&mut self, enabled: bool) {
         #[cfg(all(zopro_resource_schedule, target_os = "linux", target_arch = "x86_64"))]
         {
@@ -4465,6 +4473,7 @@ impl Key {
     /// Use the smaller caller-attached pool for the large native G1 K query.
     /// Requires sufficient scratch under the proof workspace policy.
     /// Disabled by default.
+    #[doc(hidden)]
     pub fn set_g1_k_on_frontend(&mut self, enabled: bool) {
         self.g1_k_on_frontend = enabled;
     }
@@ -4473,6 +4482,7 @@ impl Key {
     /// This also reserves initial table space for one class per three B2 terms.
     /// The workspace policy still governs admission. Disabled by default.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[doc(hidden)]
     pub fn set_grouped_b2_serial_preparation(&mut self, enabled: bool) {
         self.grouped_b2_serial_preparation = enabled;
     }
@@ -4481,6 +4491,7 @@ impl Key {
     /// Retains a bounded index plan under the workspace policy. Each proof
     /// checks equality before reusing a scalar class. Disabled by default.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[doc(hidden)]
     pub fn set_grouped_b2_poseidon_origins(&mut self, enabled: bool) {
         self.grouped_b2_poseidon_origins = enabled;
         #[cfg(zopro_resource_schedule)]
@@ -4493,6 +4504,7 @@ impl Key {
 
     /// Control scalar grouping for the native exclusive G2 evaluator.
     /// Grouping is enabled by default.
+    #[doc(hidden)]
     pub fn set_exclusive_g2_grouping(&mut self, enabled: bool) {
         self.exclusive_g2_grouping = enabled;
     }
@@ -4502,6 +4514,7 @@ impl Key {
     /// Prepare corrections from public offsets for this CPU key.
     /// An unsupported key or insufficient preparation budget disables the
     /// option and returns `Ok(false)`. An invalid file returns an error.
+    #[doc(hidden)]
     pub fn prepare_public_wire_offsets(&mut self, bytes: &[u8]) -> Result<bool, &'static str> {
         #[cfg(all(
             zopro_resource_schedule,

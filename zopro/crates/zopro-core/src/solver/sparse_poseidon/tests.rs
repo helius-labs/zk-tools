@@ -1,17 +1,5 @@
 use super::*;
 
-fn u32_at(data: &[u8], pos: &mut usize) -> usize {
-    let x = u32::from_le_bytes(data[*pos..*pos + 4].try_into().unwrap());
-    *pos += 4;
-    x as usize
-}
-fn field_at(data: &[u8], pos: &mut usize) -> Fr {
-    let limbs = core::array::from_fn(|i| {
-        u64::from_le_bytes(data[*pos + 8 * i..*pos + 8 * i + 8].try_into().unwrap())
-    });
-    *pos += 32;
-    Fr::from_canonical(limbs).unwrap()
-}
 fn fixture(t: usize, n: usize, forms: &[Vec<(usize, Fr)>], reverse: bool) -> Plan {
     let inputs = t + 1;
     let n_wires = inputs + 3 * n;
@@ -164,32 +152,118 @@ fn execute(
     };
     (result, vec![w, a, b, c])
 }
+fn symbolic_forms(t: usize) -> Vec<Vec<(usize, Fr)>> {
+    use std::collections::BTreeMap;
+    type Form = BTreeMap<usize, Fr>;
+
+    fn add_scaled(dst: &mut Form, src: &Form, scale: Fr) {
+        if scale == Fr::ZERO {
+            return;
+        }
+        for (&sym, &coeff) in src {
+            let entry = dst.entry(sym).or_insert(Fr::ZERO);
+            *entry += scale * coeff;
+            if *entry == Fr::ZERO {
+                dst.remove(&sym);
+            }
+        }
+    }
+
+    fn apply_matrix(state: &[Form], t: usize, matrix: &[Fr]) -> Vec<Form> {
+        (0..t)
+            .map(|i| {
+                let mut out = Form::new();
+                for j in 0..t {
+                    add_scaled(&mut out, &state[j], matrix[i * t + j]);
+                }
+                out
+            })
+            .collect()
+    }
+
+    fn to_vec(form: &Form) -> Vec<(usize, Fr)> {
+        form.iter()
+            .filter(|(_, coeff)| **coeff != Fr::ZERO)
+            .map(|(&sym, &coeff)| (sym, coeff))
+            .collect()
+    }
+
+    let (partial, a) = parameters(t);
+    let n = 7 * t + partial;
+    let count = 8 * t + partial;
+    let mds = &a[count..count + t * t];
+    let pre = &a[count + t * t..count + 2 * t * t];
+    let sparse = count + 2 * t * t;
+
+    let mut forms = Vec::with_capacity(n);
+    let mut state: Vec<Form> = (0..t)
+        .map(|i| {
+            forms.push(vec![(n + 1 + i, Fr::ONE)]);
+            BTreeMap::from([(i + 1, Fr::ONE)])
+        })
+        .collect();
+    state = apply_matrix(&state, t, mds);
+
+    let mut k = t;
+    for r in [2, 3] {
+        for i in 0..t {
+            add_scaled(&mut state[i], &BTreeMap::from([(0, Fr::ONE)]), a[r * t + i]);
+            forms.push(to_vec(&state[i]));
+            state[i] = BTreeMap::from([(k + 1, Fr::ONE)]);
+            k += 1;
+        }
+        state = apply_matrix(&state, t, if r == 3 { pre } else { mds });
+    }
+
+    let mut c = 4 * t;
+    add_scaled(&mut state[0], &BTreeMap::from([(0, Fr::ONE)]), a[c]);
+    c += 1;
+    for r in 0..partial {
+        let offset = sparse + r * (2 * t - 1);
+        forms.push(to_vec(&state[0]));
+        let head = BTreeMap::from([(k + 1, Fr::ONE)]);
+        k += 1;
+        let mut next0 = Form::new();
+        if r + 1 < partial {
+            add_scaled(&mut next0, &BTreeMap::from([(0, Fr::ONE)]), a[c]);
+            c += 1;
+        }
+        add_scaled(&mut next0, &head, a[offset]);
+        for j in 1..t {
+            add_scaled(&mut next0, &state[j], a[offset + j]);
+        }
+        for i in 1..t {
+            add_scaled(&mut state[i], &head, a[offset + t + i - 1]);
+        }
+        state[0] = next0;
+    }
+
+    for _ in 0..4 {
+        for i in 0..t {
+            add_scaled(&mut state[i], &BTreeMap::from([(0, Fr::ONE)]), a[c + i]);
+            forms.push(to_vec(&state[i]));
+            state[i] = BTreeMap::from([(k + 1, Fr::ONE)]);
+            k += 1;
+        }
+        c += t;
+        state = apply_matrix(&state, t, mds);
+    }
+    assert_eq!(forms.len(), n);
+    forms
+}
+
 #[test]
 fn every_width_exact_rows_and_adversarial_rejection() {
-    let bytes = include_bytes!("all-widths.bin");
-    let mut cursor = 0;
-    let widths = u32_at(bytes, &mut cursor);
-    assert_eq!(widths, 12);
     let mut comparisons = 0;
     let mut rejected = 0;
     let mut errors = 0;
-    for _ in 0..widths {
-        let t = u32_at(bytes, &mut cursor);
-        let n = u32_at(bytes, &mut cursor);
+    for t in 2..=13 {
         let (partial, a) = parameters(t);
-        assert_eq!(n, 7 * t + partial);
-        let mut forms = Vec::new();
-        for _ in 0..n {
-            let length = u32_at(bytes, &mut cursor);
-            let mut row = Vec::new();
-            for _ in 0..length {
-                row.push((u32_at(bytes, &mut cursor), field_at(bytes, &mut cursor)));
-            }
-            forms.push(row);
-        }
+        let n = 7 * t + partial;
+        let forms = symbolic_forms(t);
         let pattern = Pattern::new(t, partial, a).unwrap();
-        // The fixture coefficients come from a separate Python big-integer
-        // symbolic evaluator. The production Pattern does not construct them.
+        // The fixture coefficients come from an independent BTreeMap symbolic
+        // evaluator above; the production Pattern does not construct them.
         for reverse in [false, true] {
             let plan = fixture(t, n, &forms, reverse);
             let image = plan.image();
@@ -276,7 +350,6 @@ fn every_width_exact_rows_and_adversarial_rejection() {
             rejected += 1;
         }
     }
-    assert_eq!(cursor, bytes.len());
     assert_eq!(comparisons, 384);
     assert_eq!(rejected, 48);
     assert_eq!(errors, 48);

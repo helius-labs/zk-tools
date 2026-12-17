@@ -95,6 +95,7 @@ pub struct Prover {
 impl Prover {
     /// Opt into packed cyclotomic squaring during proof verification on
     /// native AVX-512 IFMA builds. This uses no extra key tables.
+    #[doc(hidden)]
     pub fn set_packed_final_exponentiation(&mut self, enabled: bool) {
         self.verifying_key.set_packed_final_exponentiation(enabled);
     }
@@ -106,6 +107,7 @@ impl Prover {
     /// use this pool and allocate their temporary output before dispatch.
     /// Pass `None` to detach it.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[doc(hidden)]
     pub fn set_frontend_pool(
         &mut self,
         pool: Option<std::sync::Arc<zopro_core::FrontendThreadPool>>,
@@ -117,6 +119,7 @@ impl Prover {
     /// native IFMA builds with resource scheduling. The prover checks scratch
     /// space at dispatch. Enable per key when the two pools use separate cores.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[doc(hidden)]
     pub fn set_grouped_g2_on_frontend(&mut self, enabled: bool) {
         self.key.set_grouped_g2_on_frontend(enabled);
     }
@@ -125,12 +128,14 @@ impl Prover {
     /// caller-attached frontend pool when additional scratch is available.
     /// Disabled by default.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[doc(hidden)]
     pub fn set_raw_g1_a_on_frontend(&mut self, enabled: bool) {
         self.key.set_raw_g1_a_on_frontend(enabled);
     }
 
     /// Fuse inverse, Euler-weight and forward work within native CPU FFT leaves.
     /// Disabled by default. Portable and other quotient routes keep their ordinary path.
+    #[doc(hidden)]
     pub fn set_euler_fft_leaf_fusion(&mut self, enabled: bool) {
         self.key.set_euler_fft_leaf_fusion(enabled);
     }
@@ -138,6 +143,7 @@ impl Prover {
     /// Attach a disjoint worker pool for a small exclusive G2 query.
     /// Enable quotient overlap to start G2 before the product FFT.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[doc(hidden)]
     pub fn set_exclusive_g2_pool(
         &mut self,
         pool: Option<std::sync::Arc<zopro_core::FrontendThreadPool>>,
@@ -148,6 +154,7 @@ impl Prover {
 
     /// Set a caller-owned pool for CPU witness instructions.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[doc(hidden)]
     pub fn set_solver_pool(
         &mut self,
         pool: Option<std::sync::Arc<zopro_core::FrontendThreadPool>>,
@@ -157,6 +164,7 @@ impl Prover {
 
     /// Reduce eligible grouped query points within the CPU scratch budget.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[doc(hidden)]
     pub fn set_grouped_point_tiling(&mut self, enabled: bool) {
         self.key.set_grouped_point_tiling(enabled);
     }
@@ -165,6 +173,7 @@ impl Prover {
     /// Enable per key when the caller uses disjoint cores. Dispatch checks
     /// the workspace budget. Disabled by default.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[doc(hidden)]
     pub fn set_g1_k_on_frontend(&mut self, enabled: bool) {
         self.key.set_g1_k_on_frontend(enabled);
     }
@@ -172,6 +181,7 @@ impl Prover {
     /// Use serial scalar preparation and a larger initial table for medium grouped B2 queries.
     /// The workspace policy still governs admission. Disabled by default.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[doc(hidden)]
     pub fn set_grouped_b2_serial_preparation(&mut self, enabled: bool) {
         self.key.set_grouped_b2_serial_preparation(enabled);
     }
@@ -180,6 +190,7 @@ impl Prover {
     /// The prover checks scalar equality before reusing any class.
     /// Disabled by default.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[doc(hidden)]
     pub fn set_grouped_b2_poseidon_origins(&mut self, enabled: bool) {
         self.key.set_grouped_b2_poseidon_origins(enabled);
     }
@@ -187,6 +198,7 @@ impl Prover {
     /// Control scalar grouping for the native exclusive G2 evaluator.
     /// Grouping is enabled by default.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[doc(hidden)]
     pub fn set_exclusive_g2_grouping(&mut self, enabled: bool) {
         self.key.set_exclusive_g2_grouping(enabled);
     }
@@ -195,6 +207,7 @@ impl Prover {
     /// keys with up to sixteen public inputs. Uses the existing Rayon pool.
     /// The default is sequential verification after generation.
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[doc(hidden)]
     pub fn set_overlap_verification(&mut self, enabled: bool) {
         self.overlap_verification = enabled;
     }
@@ -209,6 +222,7 @@ impl Prover {
     /// Preparation derives correction points from the loaded proving key. The
     /// caller can release the input bytes after this call. Unsupported routes
     /// and insufficient optional memory return `Ok(false)`.
+    #[doc(hidden)]
     pub fn prepare_public_wire_offsets(&mut self, bytes: &[u8]) -> Result<bool, &'static str> {
         self.key.prepare_public_wire_offsets(bytes)
     }

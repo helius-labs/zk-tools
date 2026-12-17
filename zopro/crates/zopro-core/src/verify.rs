@@ -184,6 +184,7 @@ impl VerifyingKey {
     }
 
     /// Opt into packed cyclotomic squaring for verification on native IFMA builds.
+    #[doc(hidden)]
     pub fn set_packed_final_exponentiation(&mut self, enabled: bool) {
         self.packed_final_exponentiation = enabled;
     }

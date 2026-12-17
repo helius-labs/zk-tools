@@ -211,26 +211,49 @@ fn retain_charge(counter: &AtomicUsize, charge: &mut usize, bytes: Option<usize>
 }
 
 #[cfg(all(target_os = "macos", target_arch = "aarch64", zopro_bounded_schedule))]
-fn macos_free_memory() -> Option<usize> {
-    // Use free pages to bound optional preparation on unified memory.
-    let mut pages = 0u32;
-    let mut len = core::mem::size_of_val(&pages);
-    // SAFETY: the sysctl output points to len bytes of writable storage.
+fn macos_vm_available_bytes() -> Option<usize> {
+    // Query Mach VM statistics rather than sysctl vm.page_free_count:
+    // host_statistics64 works inside macOS sandboxes and includes reclaimable
+    // inactive pages instead of only strictly free pages.
+    extern "C" {
+        fn mach_host_self() -> libc::mach_port_t;
+        fn mach_port_deallocate(
+            task: libc::mach_port_t,
+            name: libc::mach_port_t,
+        ) -> libc::kern_return_t;
+    }
+    let mut info: libc::vm_statistics64 = unsafe { core::mem::zeroed() };
+    let mut count = libc::HOST_VM_INFO64_COUNT;
+    // SAFETY: mach_host_self returns a send right to the host port; we pass a
+    // valid vm_statistics64 buffer with HOST_VM_INFO64_COUNT and release the port.
     let status = unsafe {
-        libc::sysctlbyname(
-            c"vm.page_free_count".as_ptr(),
-            (&mut pages as *mut u32).cast(),
-            &mut len,
-            core::ptr::null_mut(),
-            0,
-        )
+        let host = mach_host_self();
+        let kr = libc::host_statistics64(
+            host,
+            libc::HOST_VM_INFO64,
+            (&mut info as *mut libc::vm_statistics64).cast(),
+            &mut count,
+        );
+        #[allow(deprecated)]
+        let _ = mach_port_deallocate(libc::mach_task_self(), host);
+        kr
     };
-    if status != 0 || len != core::mem::size_of_val(&pages) {
+    if status != libc::KERN_SUCCESS {
         return None;
     }
     // SAFETY: sysconf reads the page size and takes no pointers.
     let page_size = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).ok()?;
-    (pages as usize).checked_mul(page_size)
+    let pages = (info.free_count as usize).checked_add(info.inactive_count as usize)?;
+    pages.checked_mul(page_size)
+}
+
+#[cfg(all(target_os = "macos", target_arch = "aarch64", zopro_bounded_schedule))]
+fn macos_free_memory() -> Option<usize> {
+    // Keep unit tests deterministic across host memory pressure, matching headroom().
+    if cfg!(test) {
+        return Some(1 << 30);
+    }
+    macos_vm_available_bytes()
 }
 
 // Account allocation capacities, with a small per-allocation margin. Required
@@ -429,6 +452,12 @@ mod tests {
     fn huge_circuits_never_prepare_optional_tables() {
         assert!(Reservation::acquire(1 << 28, Some(1)).is_none());
         assert!(Reservation::acquire(8, None).is_none());
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64", zopro_bounded_schedule))]
+    #[test]
+    fn macos_vm_available_memory_reports_nonzero_headroom() {
+        let bytes = macos_vm_available_bytes().expect("host_statistics64 succeeds on macOS");
+        assert!(bytes > 0);
     }
     #[cfg(any(target_os = "linux", target_os = "android"))]
     #[test]
