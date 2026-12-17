@@ -41,11 +41,9 @@ impl Reservation {
             return None;
         }
         let _admission = ADMISSION.lock().ok()?;
-        WORKSPACES
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                n.checked_add(workspace)
-            })
-            .ok()?;
+        if !reserve(&WORKSPACES, workspace, usize::MAX) {
+            return None;
+        }
         // This token releases the forecast even if a later OS query or
         // admission fails. Growth charges only new index/output allocations.
         let mut owner = Self(0, workspace);
@@ -273,11 +271,16 @@ pub(crate) fn allocation_bytes<T>(values: &Vec<T>) -> Option<usize> {
 }
 
 fn reserve(counter: &AtomicUsize, peak: usize, limit: usize) -> bool {
-    counter
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
-            used.checked_add(peak).filter(|&total| total <= limit)
-        })
-        .is_ok()
+    let mut used = counter.load(Ordering::Acquire);
+    loop {
+        let Some(total) = used.checked_add(peak).filter(|&total| total <= limit) else {
+            return false;
+        };
+        match counter.compare_exchange_weak(used, total, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => return true,
+            Err(observed) => used = observed,
+        }
+    }
 }
 
 #[cfg(all(gpu, target_os = "ios"))]

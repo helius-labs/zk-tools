@@ -6,14 +6,33 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 const LARGE: usize = 128 << 10;
 static RECLAIM_USERS: AtomicUsize = AtomicUsize::new(0);
 
+fn checked_add_atomic(
+    counter: &AtomicUsize,
+    delta: usize,
+    success: Ordering,
+    failure: Ordering,
+) -> bool {
+    let mut current = counter.load(failure);
+    loop {
+        let Some(next) = current.checked_add(delta) else {
+            return false;
+        };
+        match counter.compare_exchange_weak(current, next, success, failure) {
+            Ok(_) => return true,
+            Err(observed) => current = observed,
+        }
+    }
+}
+
 pub struct Guard(bool);
 impl Guard {
     pub fn enter() -> Self {
-        Self(
-            RECLAIM_USERS
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
-                .is_ok(),
-        )
+        Self(checked_add_atomic(
+            &RECLAIM_USERS,
+            1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ))
     }
 }
 impl Drop for Guard {
@@ -44,11 +63,7 @@ impl ProofScope {
     }
     pub(crate) fn enter(workspace: Option<usize>) -> Self {
         let bytes = workspace.filter(|&bytes| {
-            ACTIVE_BYTES
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-                    n.checked_add(bytes)
-                })
-                .is_ok()
+            checked_add_atomic(&ACTIVE_BYTES, bytes, Ordering::AcqRel, Ordering::Acquire)
         });
         let reclaim = bytes.is_none()
             || needs_reclaim(
