@@ -5,7 +5,6 @@ use super::{
 use crate::msm::{BatchInverse, apple_class_tiles};
 use crate::preparation::allocation_bytes;
 use hashbrown::HashTable;
-use std::hash::BuildHasher;
 use zopro_bn254::{Affine, CurveConfig, Fr};
 
 pub(super) fn group<C: CurveConfig>(scalars: &[Fr]) -> Option<ScalarGroups>

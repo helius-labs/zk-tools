@@ -1,7 +1,7 @@
 use super::{affine_buckets, batch_size, digit, top_window, Window};
 use crate::msm::BatchInverse;
 use rayon::prelude::*;
-use zopro_bn254::{Field, Fq, Fr, G1Affine, G1Config, G1Projective};
+use zopro_bn254::{Fq, Fr, G1Affine, G1Config, G1Projective};
 fn feed(
     state: &mut Window<G1Config>,
     points: &[G1Affine],

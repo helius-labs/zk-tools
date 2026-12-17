@@ -1,13 +1,16 @@
 //! Optional perf control and process accounting for SDK benchmarks.
+use std::{io, path::Path};
+#[cfg(target_os = "linux")]
 use std::{
     fs::{File, OpenOptions},
-    io::{self, Read, Write},
-    path::Path,
+    io::{Read, Write},
     time::{Duration, Instant},
 };
 
 pub struct Control {
+    #[cfg(target_os = "linux")]
     command: File,
+    #[cfg(target_os = "linux")]
     acknowledgement: File,
     enabled: bool,
 }

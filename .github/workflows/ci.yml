@@ -15,18 +15,28 @@ defaults:
 jobs:
   cpu:
     runs-on: ubuntu-latest
+    env:
+      RUSTFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: zopro
+      - run: cargo test --workspace
       - run: cargo test --workspace --release
+      - run: cargo check --workspace --features zopro-core/wgpu --all-targets
+      - run: cargo check -p zopro-bn254 -p zopro-core -p zopro-prover -p zopro-spr --no-default-features
+      - run: cargo check --target wasm32-unknown-unknown -p zopro-bn254 -p zopro-core -p zopro-prover -p zopro-spr
+      - run: cargo check --target wasm32-unknown-unknown -p zopro-bn254 -p zopro-core -p zopro-prover -p zopro-spr --features zopro-core/wgpu
+      - run: cargo check --target wasm32-unknown-unknown -p zopro-bn254 -p zopro-core -p zopro-prover -p zopro-spr --features zopro-core/no-bundler
   ifma:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     env:
-      RUSTFLAGS: -C target-feature=+adx,+avx2,+avx512dq,+avx512ifma,+avx512vl
+      RUSTFLAGS: -D warnings -C target-feature=+adx,+avx2,+avx512dq,+avx512ifma,+avx512vl
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
@@ -80,6 +90,8 @@ jobs:
             --lib --tests -- "${args[@]}"
   metal:
     runs-on: macos-latest
+    env:
+      RUSTFLAGS: -D warnings
     steps:
       - uses: actions/checkout@v6
       - uses: dtolnay/rust-toolchain@stable
@@ -88,4 +100,5 @@ jobs:
           workspaces: zopro
       # GPU tests skip without a GPU; the kernels still compile.
       - run: cargo test --workspace --release
-      - run: cargo test --release -p zopro-core --features metal
+      - run: cargo test --release -p zopro-core -p zopro-prover --features zopro-core/metal
+      - run: cargo test -p zopro-core --lib

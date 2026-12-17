@@ -1,7 +1,7 @@
 //! Proof-local borrowed pending operands for ordinary G2 phi windows.
 use super::{batch_size, digit};
 use crate::msm::BatchAdd;
-use zopro_bn254::{Field, Fq, G2Affine, G2Config, G2Projective};
+use zopro_bn254::{Fq, G2Affine, G2Config, G2Projective};
 const BETA: Fq = Fq::from_decimal(
     "21888242871839275220042445260109153167277707414472061641714758635765020556616",
 );
@@ -267,7 +267,7 @@ mod tests {
 #[cfg(all(test, zopro_dense_busy_reset))]
 mod busy_reset_qualification {
     use super::*;
-    use zopro_bn254::{Field, Fr};
+    use zopro_bn254::Fr;
     type Config = zopro_bn254::G2Config;
     type Point = zopro_bn254::Affine<Config>;
     type Proj = zopro_bn254::Projective<Config>;

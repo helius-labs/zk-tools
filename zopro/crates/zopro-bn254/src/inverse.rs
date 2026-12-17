@@ -1,7 +1,7 @@
 //! Batched binary GCD: carry 31 low bits and 33 leading bits through each
 //! small GCD, then apply its matrix to the full integers and coefficients.
 //! Algorithm: Thomas Pornin, Optimized Binary GCD for Modular Inversion.
-//! https://github.com/pornin/bingcd/blob/main/doc/bingcd.pdf
+//! <https://github.com/pornin/bingcd/blob/main/doc/bingcd.pdf>
 use crate::{portable, Fp, FpConfig};
 use core::hint::select_unpredictable;
 

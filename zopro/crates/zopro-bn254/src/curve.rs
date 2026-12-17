@@ -359,6 +359,7 @@ pub(crate) const PSI_Y: Fq2 = fq2(
 );
 
 impl G2Affine {
+    #[cfg(test)]
     pub(crate) fn psi(&self) -> Self {
         Self::new(self.x.conjugate() * PSI_X, self.y.conjugate() * PSI_Y)
     }

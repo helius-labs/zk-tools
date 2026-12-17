@@ -1,6 +1,6 @@
 //! Signed coordinate differences for canonical R256 inputs in eight lanes.
 //! Kept outside generated arithmetic; results are normalized and strictly below 2p.
-use crate::{ifma8::Ifma8, Fp, FpConfig};
+use crate::{ifma8::Ifma8, FpConfig};
 use core::{arch::x86_64::*, marker::PhantomData};
 const MASK: u64 = (1 << 52) - 1;
 
@@ -92,9 +92,9 @@ impl<C: FpConfig> Ifma8<C, true> {
 static SIGNED_DELTA_HITS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 #[cfg(test)]
 mod signed_delta_tests {
+    use crate::Fp;
     use super::*;
     fn run<C: FpConfig, A: ark_ff::PrimeField>() {
-        use ark_ff::Field;
         let inv_r = A::from(2u64).pow([256]).inverse().unwrap();
         let convert = |v: Fp<C>| {
             A::from_le_bytes_mod_order(

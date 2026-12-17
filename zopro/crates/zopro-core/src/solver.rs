@@ -455,6 +455,7 @@ fn fused_sums_mode() -> u8 {
 }
 
 #[derive(Clone, Copy)]
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 enum SolverTaskClaims {
     Rayon,
     Dynamic,
@@ -608,11 +609,13 @@ pub(crate) struct Solution {
     pub(crate) c: Vec<Fr>,
 }
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) struct LinearCTerm {
     pub row: usize,
     pub wire: usize,
     pub coefficient: Fr,
 }
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub(crate) struct LinearC {
     pub n_wires: usize,
     pub n_public: usize,
@@ -1134,6 +1137,7 @@ impl Plan {
     // damaged image is an error rather than a fault while solving. What the
     // bounds cannot see, a plan that solves the wrong witness, the host's
     // verification of every proof does.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn from_image(image: &[u8]) -> Result<Self, &'static str> {
         Self::from_image_with_owner(image, None)
     }
@@ -1594,6 +1598,7 @@ impl Plan {
 
     /// C rows are linear in wires and retained expression-prefix slots.
     /// Include the unknown term removed from a C-side assignment.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn for_each_c(&self, mut visit: impl FnMut(usize, usize, Fr)) {
         for op in &self.ops {
             let Op::Constraint(step) = op else { continue };
@@ -1628,6 +1633,7 @@ impl Plan {
             }
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn linear_c(&self) -> LinearC {
         let mut terms = Vec::new();
         self.for_each_c(|row, wire, coefficient| {
@@ -1644,9 +1650,11 @@ impl Plan {
             terms,
         }
     }
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn basis_wires(&self) -> usize {
         self.n_wires
     }
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn basis_c_private(&self, private: &[Fr]) -> Vec<Fr> {
         assert_eq!(private.len(), self.n_wires - self.n_public);
         let mut values = vec![Fr::ZERO; self.n_constraints];
@@ -1792,6 +1800,7 @@ impl Plan {
 
     /// Builds the parallel solve's schedule now, at the key's load, rather
     /// than at its first proof (140 ms for 24 -> 2 on a Seeker).
+    #[allow(dead_code)]
     pub(crate) fn prepare(&self) {
         self.prepare_with_workspace(None, false);
     }
@@ -1871,12 +1880,14 @@ impl Plan {
         }
         #[cfg(not(all(zopro_sparse_poseidon, target_os = "macos", target_arch = "aarch64")))]
         {
+            #[allow(unused_mut)]
             let mut schedule = self.build_schedule_before_poseidon(epochs, workspace, exact);
             #[cfg(all(zopro_sparse_poseidon, not(target_os = "ios")))]
             self.tag_poseidon(&mut schedule);
             schedule
         }
     }
+    #[allow(unused_variables)]
     fn build_schedule_before_poseidon(
         &self,
         epochs: usize,
@@ -2357,18 +2368,6 @@ impl Plan {
         }
         Ok(())
     }
-
-    fn evaluate_term(&self, term: &Term, w: &[Fr]) -> Fr {
-        if term.wire() == 0 {
-            return self.coefficients[term.coefficient()];
-        }
-        match term.coefficient() {
-            1 => w[term.wire()],
-            2 => w[term.wire()].double(),
-            3 => -w[term.wire()],
-            _ => self.coefficients[term.coefficient()] * w[term.wire()],
-        }
-    }
 }
 
 // A linear-expression dot product in the host's R=2^256 representation.
@@ -2410,6 +2409,7 @@ fn dot8(coefficients: [Fr; 8], values: [Fr; 8]) -> Fr {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Plan {
     pub(crate) fn private_value_indices(&self, slots: &[usize]) -> Vec<u32> {
         (self.n_public..self.n_wires)
@@ -3732,6 +3732,7 @@ mod tests {
     }
 }
 
+#[cfg(zopro_resource_schedule)]
 impl Plan {
     pub(crate) fn stored_slot_count(&self) -> usize {
         self.n_slots

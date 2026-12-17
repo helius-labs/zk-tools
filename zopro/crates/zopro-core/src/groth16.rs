@@ -68,6 +68,7 @@ pub(crate) struct FixedBase<C: CurveConfig>(Vec<Affine<C>>);
 impl<C: CurveConfig> FixedBase<C> {
     const POINTS: usize = 64 * 15;
     // Construction holds projective points, inversion prefixes, and output.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn preparation_bytes() -> Option<usize> {
         Self::POINTS
             .checked_mul(

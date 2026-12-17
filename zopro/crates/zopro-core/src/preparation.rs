@@ -11,12 +11,14 @@ static RESERVED: AtomicUsize = AtomicUsize::new(0);
 /// Holds the peak charge through construction. After all temporary builders
 /// have returned, selected objects can release credit for freed scratch.
 #[derive(Debug)]
-pub(crate) struct Reservation(usize, usize);
+pub(crate) struct Reservation(usize, #[cfg_attr(not(zopro_resource_schedule), allow(dead_code))] usize);
 // Forecast future proof allocations for all schedules that have opted in.
+#[cfg(not(target_arch = "wasm32"))]
 static WORKSPACES: AtomicUsize = AtomicUsize::new(0);
 // Forecast updates and budget snapshots must commit together. Legacy table
 // admission shares the same optional counter and respects active forecasts.
 // Drops and credit release never take this brief admission lock.
+#[cfg(not(target_arch = "wasm32"))]
 static ADMISSION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 impl Reservation {
@@ -55,6 +57,7 @@ impl Reservation {
     }
     /// Admit optional scratch with checked capacity costs and active forecasts.
     /// The token covers construction and every consumer until it is dropped.
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn analysis(peak: Option<usize>) -> Option<Self> {
         Self::analysis_with_limit(peak, resource_limit_now)
     }
@@ -81,6 +84,7 @@ impl Reservation {
         Some(())
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn analysis_with_limit(
         peak: Option<usize>,
         limit: impl FnOnce() -> Option<usize>,
@@ -503,6 +507,7 @@ mod tests {
 // The resident key, prepared tables and existing live proof allocations are
 // already reflected in OS headroom. Forecasts deliberately remain reserved
 // as well: this errs toward fallback when several loaded keys may prove.
+#[cfg(not(target_arch = "wasm32"))]
 fn resource_limit(available: usize, workspace: usize, ceiling: usize) -> usize {
     available
         .saturating_sub(workspace)
@@ -510,9 +515,11 @@ fn resource_limit(available: usize, workspace: usize, ceiling: usize) -> usize {
         .unwrap()
         .min(ceiling)
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn resource_limit_now() -> Option<usize> {
     resource_limit_from(headroom)
 }
+#[cfg(not(target_arch = "wasm32"))]
 fn resource_limit_from(available: impl FnOnce() -> Option<usize>) -> Option<usize> {
     let ceiling = match std::env::var("ZOPRO_CPU_PREPARE_MAX_BYTES") {
         Ok(s) => s.parse().ok()?,

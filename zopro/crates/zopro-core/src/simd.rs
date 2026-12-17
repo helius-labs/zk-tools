@@ -137,10 +137,12 @@ impl<F: Mont29> Lanes<F> {
     pub(crate) fn mul(&self, b: &Self) -> Self {
         Self(self.0.mul(&b.0), core::marker::PhantomData)
     }
+    #[allow(dead_code)]
     #[inline(always)]
     pub(crate) fn sum2(&self, b: &Self, c: &Self, d: &Self) -> Self {
         Self(self.0.sum2(&b.0, &c.0, &d.0), core::marker::PhantomData)
     }
+    #[allow(dead_code)]
     #[inline(always)]
     pub(crate) fn difference2(&self, b: &Self, c: &Self, d: &Self) -> Self {
         Self(
@@ -181,7 +183,9 @@ pub(crate) trait NativeVector<F: Mont29>: Copy + Send + Sync {
     fn one() -> Self;
     fn zero() -> Self;
     fn mul(&self, b: &Self) -> Self;
+    #[allow(dead_code)]
     fn sum2(&self, b: &Self, c: &Self, d: &Self) -> Self;
+    #[allow(dead_code)]
     fn difference2(&self, b: &Self, c: &Self, d: &Self) -> Self;
     fn add(&self, b: &Self) -> Self;
     fn sub(&self, b: &Self) -> Self;
@@ -243,6 +247,7 @@ impl<F: Mont29, const MIXED: bool> NativeVector<F> for zopro_bn254::ifma::Ifma<F
     }
 }
 
+#[allow(dead_code)]
 pub(crate) type FqLanes = Lanes<Fq>;
 pub(crate) type FrLanes = Lanes<Fr>;
 
@@ -314,6 +319,7 @@ pub(crate) struct FqBatch(zopro_bn254::ifma8::Ifma8<FqConfig, true>);
     not(no_ifma)
 ))]
 impl FqBatch {
+    #[allow(dead_code)]
     #[inline(always)]
     pub(crate) fn signed_difference_scaled(&self, ay: &Self, scale: &Self, negative: u8) -> Self {
         Self(self.0.signed_difference_scaled(&ay.0, &scale.0, negative))
@@ -431,6 +437,7 @@ impl FqBatch {
     pub(crate) fn one() -> Self {
         Self(zopro_bn254::ifma8::Ifma8::one())
     }
+    #[allow(dead_code)]
     #[inline(always)]
     pub(crate) fn zero() -> Self {
         Self(zopro_bn254::ifma8::Ifma8::zero())
@@ -475,12 +482,6 @@ impl FqBatch {
     pub(crate) fn store(&self) -> [FqLimbs; 8] {
         self.get().map(FqLimbs)
     }
-}
-
-/// `a[i] * b[i]` in Fq for four lanes.
-#[inline(always)]
-pub(crate) fn fq_mul4(a: &[Fq; 4], b: &[Fq; 4]) -> [Fq; 4] {
-    FqLanes::new(a).mul(&FqLanes::new(b)).get()
 }
 
 #[cfg(not(any(
@@ -615,6 +616,7 @@ impl FqLimbs {
     }
 }
 #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+#[allow(dead_code)]
 impl FqLanes {
     #[inline(always)]
     pub(crate) fn load(a: [&FqLimbs; 4]) -> Self {

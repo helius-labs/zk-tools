@@ -465,8 +465,11 @@ impl Plan {
         let forward_weights = Weights::new(n, coset, n_inv);
         let reverse_weights = Weights::new(n, coset.inverse().unwrap(), n_inv * den);
         let started = super::trace("plan-weights", started);
+        #[allow(unused_mut)]
         let mut roots = Twiddles::new(powers(generator, n / 2));
+        #[allow(unused_mut)]
         let mut inverse_roots = Twiddles::new(powers(generator.inverse().unwrap(), n / 2));
+        #[allow(unused_mut)]
         let mut twisted = (n >= (1 << 20) && crate::simd::cpu_option("ZOPRO_CPU_TWISTED_FFT")
             || std::env::var("ZOPRO_CPU_TWISTED_FFT").is_ok_and(|v| v == "1"))
         .then(|| crate::preparation::Reservation::acquire(n, n.checked_mul(256)))
@@ -598,6 +601,7 @@ impl Plan {
         dit(&mut values, &self.roots, 0);
         values
     }
+    #[cfg(not(target_arch = "wasm32"))]
     fn basis_weights(&self) -> &Weights {
         #[cfg(all(
             feature = "ifma8",
@@ -614,29 +618,15 @@ impl Plan {
         }
         &self.reverse_weights
     }
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn basis_query_scale(&self) -> Fr {
         self.basis_weights().chunks[0].get()[0]
             * self.reverse_weights.chunks[0].get()[0].inverse().unwrap()
     }
-    pub(crate) fn basis_hash_weights(&self, hash: &mut impl FnMut(Fr)) {
-        for q in &self.inverse_roots.layers[0] {
-            for v in q.get() {
-                hash(v);
-            }
-        }
-        let weights = self.basis_weights();
-        for c in &weights.chunks {
-            let c = c.get()[0];
-            for q in &weights.lows {
-                for low in q.get() {
-                    hash(c * low);
-                }
-            }
-        }
-        hash(self.reverse_weights.chunks[0].get()[0]);
-    }
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn quotient_query_weights(&self) -> (Vec<Fr>, Vec<Fr>, Fr) {
         assert!(!self.released && self.n >= 8);
+        #[allow(unused_mut)]
         let mut weights = &self.reverse_weights;
         #[cfg(all(
             feature = "ifma8",
@@ -660,6 +650,7 @@ impl Plan {
         )
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn fused_product_output(&self) -> bool {
         #[cfg(all(
             feature = "ifma8",
@@ -685,6 +676,7 @@ impl Plan {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn coset_product_ordered(&self, a: Vec<Fr>, b: Vec<Fr>, fused: bool) -> Vec<Fr> {
         #[cfg(all(
             feature = "ifma8",
@@ -701,6 +693,7 @@ impl Plan {
         self.coset_product(a, b)
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn coset_product(&self, a: Vec<Fr>, b: Vec<Fr>) -> Vec<Fr> {
         #[cfg(all(
             feature = "ifma8",
@@ -1431,6 +1424,7 @@ mod tests {
 
 // Fused columns write32 groups of four fields per column. Queries use
 // this same permutation; the original cache representation stays natural.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn product_output_index(n: usize, output: usize) -> usize {
     let q = n / 128;
     let column = output / 128;
@@ -1675,6 +1669,7 @@ mod euler_study_tests {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Plan {
     pub(crate) fn prepare_euler_basis(&mut self) {
         assert!(!self.released && self.n >= 8);

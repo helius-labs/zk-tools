@@ -3,7 +3,6 @@ use super::{grouping_cost, grouping_sample};
 use crate::msm::BatchInverse;
 use hashbrown::{hash_table::Entry, HashTable};
 use rayon::prelude::*;
-use std::hash::BuildHasher;
 use zopro_bn254::{Affine, CurveConfig, Fr, Projective};
 
 const MAX_SHARDS: usize = 32;

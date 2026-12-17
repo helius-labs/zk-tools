@@ -1,3 +1,4 @@
+#![cfg_attr(target_arch = "wasm32", allow(dead_code))]
 use crate::simd::{FqBatch, FqLimbs, BATCH_LANES as LANES};
 use rayon::prelude::*;
 use zopro_bn254::{Affine, CurveConfig, Field, Fq, Fq2, Fr, Projective};
@@ -838,6 +839,17 @@ where
     }
 }
 
+#[cfg(any(
+    test,
+    all(
+        feature = "ifma8",
+        target_arch = "x86_64",
+        target_feature = "avx512ifma",
+        target_feature = "avx512vl",
+        target_feature = "avx512dq",
+        not(no_ifma)
+    )
+))]
 impl<C: CurveConfig<Base = Fq>> BatchAdd<C> {
     pub(super) fn apply_signed_borrowed(
         &mut self,
@@ -1425,6 +1437,7 @@ fn decode_signed_batch<C: CurveConfig>(batch: &[(u32, Affine<C>)]) -> Vec<(u32, 
 }
 
 pub(super) trait BatchInverse: Field {
+    #[allow(dead_code)]
     fn loose_batch<C: CurveConfig<Base = Self>>(
         _affine: &mut [Affine<C>],
         _busy: &mut [u64],
@@ -1493,8 +1506,6 @@ pub(super) trait BatchInverse: Field {
     fn lanes_square(a: &Self::Lanes) -> Self::Lanes;
     /// What the inversion chains multiply by: the value, or its Fq norm.
     fn lanes_norm(value: &Self::Lanes) -> FqBatch;
-    /// 1/value from the inverse of its norm.
-    fn lanes_inverse(value: &Self::Lanes, inverse_norm: &FqBatch) -> Self::Lanes;
 }
 impl BatchInverse for Fq {
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -1662,10 +1673,6 @@ impl BatchInverse for Fq {
     #[inline(always)]
     fn lanes_norm(value: &FqBatch) -> FqBatch {
         *value
-    }
-    #[inline(always)]
-    fn lanes_inverse(_: &FqBatch, inverse_norm: &FqBatch) -> FqBatch {
-        *inverse_norm
     }
 }
 impl BatchInverse for Fq2 {
@@ -1861,14 +1868,6 @@ impl BatchInverse for Fq2 {
         {
             value[0].mul(&value[0]).add(&value[1].mul(&value[1]))
         }
-    }
-    // (c0 - c1 u) / norm.
-    #[inline(always)]
-    fn lanes_inverse(value: &[FqBatch; 2], inverse_norm: &FqBatch) -> [FqBatch; 2] {
-        [
-            value[0].mul(inverse_norm),
-            FqBatch::zero().sub(&value[1].mul(inverse_norm)),
-        ]
     }
 }
 
@@ -2081,166 +2080,6 @@ mod tests {
     #[test]
     fn g2() {
         check::<zopro_bn254::G2Config>();
-    }
-}
-
-#[cfg(all(
-    target_arch = "x86_64",
-    target_os = "linux",
-    target_feature = "avx512ifma",
-    target_feature = "avx512vl",
-    target_feature = "avx512dq",
-    feature = "ifma8",
-    not(no_ifma)
-))]
-pub(crate) struct SubsetG2Sums {
-    buckets: Vec<zopro_bn254::G2Affine>,
-    batch: Vec<(u32, zopro_bn254::G2Affine)>,
-    scratch: BatchAdd<zopro_bn254::G2Config>,
-    dummy: [zopro_bn254::G2Affine; 3],
-}
-#[cfg(all(
-    target_arch = "x86_64",
-    target_os = "linux",
-    target_feature = "avx512ifma",
-    target_feature = "avx512vl",
-    target_feature = "avx512dq",
-    feature = "ifma8",
-    not(no_ifma)
-))]
-impl SubsetG2Sums {
-    pub(crate) fn new(dummy: [zopro_bn254::G2Affine; 3]) -> Self {
-        let mut buckets = vec![zopro_bn254::G2Affine::IDENTITY; 258];
-        buckets[256] = dummy[0];
-        buckets[257] = dummy[1];
-        Self {
-            buckets,
-            batch: Vec::with_capacity(258),
-            scratch: BatchAdd::default(),
-            dummy,
-        }
-    }
-    #[inline(always)]
-    fn push_at(&mut self, bit: usize, p: zopro_bn254::G2Affine) {
-        if p.is_identity() {
-            return;
-        }
-        let a = self.buckets[bit];
-        if a.is_identity() {
-            self.buckets[bit] = p;
-        } else if a.x == p.x {
-            self.buckets[bit] = if a.y == p.y {
-                (a + p).to_affine()
-            } else {
-                zopro_bn254::G2Affine::IDENTITY
-            };
-        } else {
-            self.batch.push((bit as u32, p));
-        }
-    }
-    #[inline(always)]
-    pub(crate) fn push(&mut self, bit: usize, p: zopro_bn254::G2Affine) {
-        debug_assert!(bit < 256);
-        self.push_at(bit, p);
-    }
-    pub(crate) fn flush(&mut self, pad: bool) {
-        // Each real bit is visited once per group, with two separate optional
-        // dummy buckets. Queued indices are distinct and all x differences
-        // have been checked; dummy results never enter the weighted output.
-        if pad {
-            self.push_at(256, self.dummy[2]);
-            self.push_at(257, self.dummy[2]);
-        }
-        self.scratch.apply(&mut self.buckets, &self.batch);
-        self.batch.clear();
-    }
-    pub(crate) fn finish(self) -> zopro_bn254::G2Projective {
-        let mut result = zopro_bn254::G2Projective::IDENTITY;
-        for p in self.buckets[..256].iter().rev() {
-            result = result.double();
-            result += p;
-        }
-        result
-    }
-}
-
-#[cfg(all(
-    target_arch = "x86_64",
-    target_os = "linux",
-    target_feature = "avx512ifma",
-    target_feature = "avx512vl",
-    target_feature = "avx512dq",
-    feature = "ifma8",
-    not(no_ifma)
-))]
-pub(crate) struct SubsetG1Sums {
-    buckets: Vec<zopro_bn254::G1Affine>,
-    batch: Vec<(u32, zopro_bn254::G1Affine)>,
-    scratch: BatchAdd<zopro_bn254::G1Config>,
-    dummy: [zopro_bn254::G1Affine; 3],
-}
-#[cfg(all(
-    target_arch = "x86_64",
-    target_os = "linux",
-    target_feature = "avx512ifma",
-    target_feature = "avx512vl",
-    target_feature = "avx512dq",
-    feature = "ifma8",
-    not(no_ifma)
-))]
-impl SubsetG1Sums {
-    pub(crate) fn new(dummy: [zopro_bn254::G1Affine; 3]) -> Self {
-        let mut buckets = vec![zopro_bn254::G1Affine::IDENTITY; 258];
-        buckets[256] = dummy[0];
-        buckets[257] = dummy[1];
-        Self {
-            buckets,
-            batch: Vec::with_capacity(258),
-            scratch: BatchAdd::default(),
-            dummy,
-        }
-    }
-    #[inline(always)]
-    fn push_at(&mut self, bit: usize, p: zopro_bn254::G1Affine) {
-        if p.is_identity() {
-            return;
-        }
-        let a = self.buckets[bit];
-        if a.is_identity() {
-            self.buckets[bit] = p;
-        } else if a.x == p.x {
-            self.buckets[bit] = if a.y == p.y {
-                (a + p).to_affine()
-            } else {
-                zopro_bn254::G1Affine::IDENTITY
-            };
-        } else {
-            self.batch.push((bit as u32, p));
-        }
-    }
-    #[inline(always)]
-    pub(crate) fn push(&mut self, bit: usize, p: zopro_bn254::G1Affine) {
-        debug_assert!(bit < 256);
-        self.push_at(bit, p);
-    }
-    pub(crate) fn flush(&mut self, pad: bool) {
-        // Each real bit is visited once per group, with two separate optional
-        // dummy buckets. Queued indices are distinct and all x differences
-        // have been checked; dummy results never enter the weighted output.
-        if pad {
-            self.push_at(256, self.dummy[2]);
-            self.push_at(257, self.dummy[2]);
-        }
-        self.scratch.apply(&mut self.buckets, &self.batch);
-        self.batch.clear();
-    }
-    pub(crate) fn finish(self) -> zopro_bn254::G1Projective {
-        let mut result = zopro_bn254::G1Projective::IDENTITY;
-        for p in self.buckets[..256].iter().rev() {
-            result = result.double();
-            result += p;
-        }
-        result
     }
 }
 
@@ -2951,10 +2790,20 @@ mod adaptive_tree_tests {
 ))]
 mod g2_borrowed;
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 mod uniform_prefix;
-use uniform_prefix::{
-    prefix_inverse, prefix_mul, prefix_norm, prefix_numerator, prefix_tail_inverse,
-};
+#[cfg_attr(target_arch = "wasm32", allow(unused_imports))]
+use uniform_prefix::{prefix_inverse, prefix_mul, prefix_tail_inverse};
+#[cfg(all(
+    zopro_g2_horner_buckets,
+    feature = "ifma8",
+    target_arch = "x86_64",
+    target_feature = "avx512ifma",
+    target_feature = "avx512vl",
+    target_feature = "avx512dq",
+    not(no_ifma)
+))]
+use uniform_prefix::{prefix_norm, prefix_numerator};
 
 #[cfg(all(
     test,

@@ -897,7 +897,6 @@ mod tests {
     #[test]
     fn signed_difference_scaled_matches_arkworks() {
         fn check<C: FpConfig, A: ark_ff::PrimeField>() {
-            use ark_ff::Field;
             let inv_r = A::from(2u64).pow([256]).inverse().unwrap();
             let convert = |v: Fp<C>| {
                 A::from_le_bytes_mod_order(
@@ -1064,7 +1063,6 @@ mod tests {
     #[test]
     fn small_integer_multiply_matches_arkworks() {
         fn check<C: FpConfig, A: ark_ff::PrimeField, const MIXED: bool>() {
-            use ark_ff::Field;
             let input_inverse = A::from(2u64)
                 .pow([if MIXED { 256 } else { 260 }])
                 .inverse()
@@ -1167,7 +1165,6 @@ mod tests {
     #[test]
     fn cios_carry_matches_arkworks() {
         fn check<C: FpConfig, A: ark_ff::PrimeField, const MIXED: bool>() {
-            use ark_ff::Field;
             let inv = A::from(2u64)
                 .pow([if MIXED { 256 } else { 260 }])
                 .inverse()

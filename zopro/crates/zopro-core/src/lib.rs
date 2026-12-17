@@ -199,6 +199,7 @@ pub(crate) fn random_fr() -> Fr {
     Fr::from_random_bytes(&random_bytes())
 }
 /// A uniform base field element from the system's randomness.
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn random_fq() -> Fq {
     Fq::from_random_bytes(&random_bytes())
 }
@@ -1095,6 +1096,7 @@ pub struct Key {
     grouped_point_tiling: bool,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     grouped_g2_on_frontend: bool,
+    #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
     exclusive_g2_grouping: bool,
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     raw_g1_a_on_frontend: bool,
@@ -1891,6 +1893,7 @@ impl Key {
         if built_gpu.is_some() && gpu_quotient {
             plan.release_tables();
         }
+        #[allow(unused_mut)]
         let mut key = Self {
             #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
             frontend_pool: None,
@@ -2058,6 +2061,7 @@ impl Key {
         a: Vec<Fr>,
         b: Vec<Fr>,
         c: Option<Vec<Fr>>,
+        #[cfg_attr(target_arch = "wasm32", allow(unused_variables))]
         public: Option<&[Fr]>,
         omit_b: bool,
         #[cfg(gpu)] preloaded: Option<std::sync::MutexGuard<'_, zopro_metal::Quotient>>,

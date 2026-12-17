@@ -1,7 +1,7 @@
 use super::*;
 use crate::msm::BatchInverse;
 use crate::msm_affine::{msm_grouped, msm_raw};
-use zopro_bn254::{CurveConfig, Field, G1Config, G2Config, Projective};
+use zopro_bn254::{CurveConfig, G1Config, G2Config, Projective};
 #[test]
 fn sample_keeps_repeated_and_dense_zero_inputs() {
     let mut cases = 0;

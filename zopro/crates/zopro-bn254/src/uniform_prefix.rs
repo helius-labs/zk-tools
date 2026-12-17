@@ -21,7 +21,7 @@ pub fn div16_root<C: FpConfig>(value: Fp<C>) -> Fp<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ark_ff::{Field, PrimeField};
+    use ark_ff::PrimeField;
     fn bytes(x: [u64; 4]) -> [u8; 32] {
         let mut b = [0; 32];
         for i in 0..4 {

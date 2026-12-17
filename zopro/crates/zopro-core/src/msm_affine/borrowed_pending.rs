@@ -2,7 +2,7 @@
 use super::{batch_size, digit, top_window};
 use crate::msm::BatchAdd;
 use rayon::prelude::*;
-use zopro_bn254::{Affine, CurveConfig, Field, Fq, Fr, Projective};
+use zopro_bn254::{Affine, CurveConfig, Fq, Fr, Projective};
 
 mod balanced;
 
@@ -471,7 +471,7 @@ mod tests {
 #[cfg(all(test, zopro_dense_busy_reset))]
 mod busy_reset_qualification {
     use super::*;
-    use zopro_bn254::{Field, Fr};
+    use zopro_bn254::Fr;
     type Config = zopro_bn254::G1Config;
     type Point = zopro_bn254::Affine<Config>;
     type Proj = zopro_bn254::Projective<Config>;

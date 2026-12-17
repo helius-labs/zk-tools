@@ -26,64 +26,40 @@ pub(super) fn prefix_mul(a: &FqBatch, b: &FqBatch) -> FqBatch {
         a.mul(b)
     }
 }
+#[cfg(all(
+    zopro_g2_horner_buckets,
+    feature = "ifma8",
+    target_arch = "x86_64",
+    target_feature = "avx512ifma",
+    target_feature = "avx512vl",
+    target_feature = "avx512dq",
+    not(no_ifma)
+))]
 #[inline(always)]
 pub(super) fn prefix_norm(dx: &[FqBatch; 2]) -> FqBatch {
-    #[cfg(all(
-        feature = "ifma8",
-        target_arch = "x86_64",
-        target_feature = "avx512ifma",
-        target_feature = "avx512vl",
-        target_feature = "avx512dq",
-        not(no_ifma)
-    ))]
-    {
-        dx[0].sum2_div16(&dx[0], &dx[1], &dx[1])
-    }
-    #[cfg(not(all(
-        feature = "ifma8",
-        target_arch = "x86_64",
-        target_feature = "avx512ifma",
-        target_feature = "avx512vl",
-        target_feature = "avx512dq",
-        not(no_ifma)
-    )))]
-    {
-        Fq2::lanes_norm(dx)
-    }
+    dx[0].sum2_div16(&dx[0], &dx[1], &dx[1])
 }
+#[cfg(all(
+    zopro_g2_horner_buckets,
+    feature = "ifma8",
+    target_arch = "x86_64",
+    target_feature = "avx512ifma",
+    target_feature = "avx512vl",
+    target_feature = "avx512dq",
+    not(no_ifma)
+))]
 #[inline(always)]
 pub(super) fn prefix_numerator(
     dy: &[FqBatch; 2],
     dx: &[FqBatch; 2],
     factor: &FqBatch,
 ) -> [FqBatch; 2] {
-    #[cfg(all(
-        feature = "ifma8",
-        target_arch = "x86_64",
-        target_feature = "avx512ifma",
-        target_feature = "avx512vl",
-        target_feature = "avx512dq",
-        not(no_ifma)
-    ))]
-    {
-        [
-            dy[0].sum2_div16(&dx[0], &dy[1], &dx[1]).mul_div16(factor),
-            dy[1]
-                .difference2_div16(&dx[0], &dy[0], &dx[1])
-                .mul_div16(factor),
-        ]
-    }
-    #[cfg(not(all(
-        feature = "ifma8",
-        target_arch = "x86_64",
-        target_feature = "avx512ifma",
-        target_feature = "avx512vl",
-        target_feature = "avx512dq",
-        not(no_ifma)
-    )))]
-    {
-        Fq2::lanes_scaled_numerator(dy, dx, factor)
-    }
+    [
+        dy[0].sum2_div16(&dx[0], &dy[1], &dx[1]).mul_div16(factor),
+        dy[1]
+            .difference2_div16(&dx[0], &dy[0], &dx[1])
+            .mul_div16(factor),
+    ]
 }
 #[inline(always)]
 pub(super) fn prefix_inverse(

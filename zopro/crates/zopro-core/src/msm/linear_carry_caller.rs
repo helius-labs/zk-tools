@@ -114,17 +114,6 @@ impl G1Caller {
             self.scratch.tail.capacity() * core::mem::size_of::<[Fq; 5]>(),
         ]
     }
-    pub fn digest(&self) -> Vec<u8> {
-        let mut out = vec![];
-        for p in &self.buckets {
-            for f in [p.x, p.y] {
-                for w in f.to_canonical() {
-                    out.extend_from_slice(&w.to_le_bytes());
-                }
-            }
-        }
-        out
-    }
 }
 
 pub struct G2Caller {
@@ -132,7 +121,6 @@ pub struct G2Caller {
     buckets: Vec<G2Affine>,
     incoming: Vec<G2Affine>,
     owned: Vec<(u32, G2Affine)>,
-    unsigned: Vec<(u32, G2Affine)>,
     scratch: Fq2AddScratch,
     size: usize,
     seed: u64,
@@ -162,16 +150,11 @@ impl G2Caller {
                 )
             })
             .collect();
-        let unsigned = owned
-            .iter()
-            .map(|&(i, p)| ((i & 0x7fffffff), if i >> 31 != 0 { -p } else { p }))
-            .collect();
         Self {
             buckets: source.clone(),
             source,
             incoming,
             owned,
-            unsigned,
             size,
             seed,
             scratch: Fq2AddScratch {
@@ -237,17 +220,6 @@ impl G2Caller {
             self.scratch.prefix_records.capacity() * core::mem::size_of::<[FqBatch; 2]>(),
             self.scratch.tail.capacity() * core::mem::size_of::<[Fq2; 5]>(),
         ]
-    }
-    pub fn digest(&self) -> Vec<u8> {
-        let mut out = vec![];
-        for p in &self.buckets {
-            for f in [p.x.c0, p.x.c1, p.y.c0, p.y.c1] {
-                for w in f.to_canonical() {
-                    out.extend_from_slice(&w.to_le_bytes());
-                }
-            }
-        }
-        out
     }
 }
 

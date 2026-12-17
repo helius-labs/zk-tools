@@ -10,6 +10,17 @@
 use crate::msm::{BatchAdd, BatchInverse};
 use rayon::prelude::*;
 use zopro_bn254::{Affine, CurveConfig, Field, Fq, Fr, Projective};
+#[cfg(any(
+    test,
+    all(
+        feature = "ifma8",
+        target_arch = "x86_64",
+        target_feature = "avx512ifma",
+        target_feature = "avx512vl",
+        target_feature = "avx512dq",
+        not(no_ifma)
+    )
+))]
 pub(super) mod borrowed_pending;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 mod borrowed_scalar;
@@ -329,6 +340,7 @@ where
 }
 
 /// Compact the CPU's G2 query while the small Metal proof runs its G1 work.
+#[cfg(gpu)]
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub(super) fn try_apple_compact_g2(
     bases: &[zopro_bn254::G2Affine],
@@ -809,6 +821,7 @@ fn digit(words: &[u64; 4], w: usize, width: usize) -> i16 {
 /// Overlapping radix-2^width Booth digits. Incoming carry is the previous
 /// unsigned window's sign bit, so no backwards carry-chain scan is needed.
 /// Digits lie in [-2^(width-1),+2^(width-1)] and telescope to the input.
+#[cfg(zopro_booth_digits)]
 #[inline(always)]
 fn booth_digit(words: &[u64; 4], w: usize, width: usize) -> i16 {
     if w == 0 {
@@ -1228,6 +1241,7 @@ where
 
     /// Adds `point` to a bucket not in the batch: at once when the bucket is
     /// empty, or the sum is a doubling or zero; else into the batch.
+    #[allow(dead_code)]
     #[inline(always)]
     fn add(&mut self, bucket: usize, point: Affine<C>) {
         self.add_signed(u32::try_from(bucket).expect("bucket index fits u32"), point);

@@ -1,6 +1,6 @@
 //! Independent field oracle for the default module, including raw range bounds.
 use super::*;
-use ark_ff::{Field, PrimeField};
+use ark_ff::PrimeField;
 fn bytes(w: [u64; 4]) -> [u8; 32] {
     let mut out = [0; 32];
     for (chunk, word) in out.chunks_mut(8).zip(w) {

@@ -2,7 +2,7 @@
 //! Leaf kernels here do not fork while their scratch is live. Suspended window
 //! parents retain buckets/indices, not one full streaming Window per task.
 pub(crate) use super::grouping_cost::vector;
-use super::grouping_cost::{add, hash_table, limits as group_limits, mul};
+use super::grouping_cost::{add, limits as group_limits, mul};
 use super::*;
 use core::mem::size_of;
 use zopro_bn254::{
@@ -432,6 +432,7 @@ pub(crate) struct Geometry {
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Forecast {
     pub fields: usize,
+    #[allow(dead_code)]
     pub msms: usize,
     pub total: usize,
 }
@@ -516,6 +517,7 @@ pub(crate) fn forecast(g: Geometry) -> Option<Forecast> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::msm_affine::grouping_cost::hash_table;
     #[test]
     fn native_phase_forecast_overflow_and_cache_envelopes() {
         assert!(vector::<Fr>(usize::MAX, true).is_none());

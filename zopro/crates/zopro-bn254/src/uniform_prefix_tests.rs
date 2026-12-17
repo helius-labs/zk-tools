@@ -1,6 +1,6 @@
 //! Fresh native oracle population for uniform prefix primitives.
 use crate::{Fp, FpConfig, FqConfig, FrConfig};
-use ark_ff::{Field, PrimeField};
+use ark_ff::PrimeField;
 use core::{
     arch::x86_64::{__m256i, __m512i},
     marker::PhantomData,
