@@ -401,6 +401,40 @@ fn producer_before(producer: &[u32], wire: usize, op: usize) -> Option<usize> {
     (p != u32::MAX && (p as usize) < op).then_some(p as usize)
 }
 
+/// Why a witness did not solve.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SolveError {
+    /// The witness does not satisfy the circuit's constraint `constraint`.
+    Unsatisfied { constraint: usize },
+    /// Anything else: a witness of the wrong size, a failed kernel.
+    Failed(String),
+}
+
+impl std::fmt::Display for SolveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsatisfied { constraint } => {
+                write!(f, "constraint #{constraint} is not satisfied")
+            }
+            Self::Failed(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for SolveError {}
+
+impl From<String> for SolveError {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl From<&str> for SolveError {
+    fn from(message: &str) -> Self {
+        Self::Failed(message.to_owned())
+    }
+}
+
 impl Plan {
     /// The plan's sizes in memory, for the trace build.
     #[allow(dead_code)]
@@ -993,15 +1027,15 @@ impl Plan {
     }
 
     #[cfg(test)]
-    pub(crate) fn solve(&self, witness: &[Fr]) -> Result<Solution, String> {
+    pub(crate) fn solve(&self, witness: &[Fr]) -> Result<Solution, SolveError> {
         self.solve_in(witness, self.n_constraints)
     }
 
     /// `solve`, with room in a, b and c for `domain` elements: the quotient
     /// pads them to the domain in place rather than reallocating them.
-    pub(crate) fn solve_in(&self, witness: &[Fr], domain: usize) -> Result<Solution, String> {
+    pub(crate) fn solve_in(&self, witness: &[Fr], domain: usize) -> Result<Solution, SolveError> {
         if witness.len() != self.n_inputs - 1 {
-            return Err("invalid witness size".into());
+            return Err(SolveError::Failed("invalid witness size".into()));
         }
         let mut w = vec![Fr::ZERO; self.n_wires + self.n_slots];
         w[0] = Fr::ONE;
@@ -1163,7 +1197,7 @@ impl Plan {
     /// # Safety
     /// `v` points at the solve's vectors, and every wire the op reads is
     /// written (by an earlier op of the same thread, or before the epoch).
-    unsafe fn run(&self, op: &Op, v: View) -> Result<(), String> {
+    unsafe fn run(&self, op: &Op, v: View) -> Result<(), SolveError> {
         let get = |i: usize| unsafe { *v.w.add(i) };
         let set = |i: usize, value: Fr| unsafe { *v.w.add(i) = value };
         let term_value = |term: &Term| -> Fr {
@@ -1228,7 +1262,9 @@ impl Plan {
                 }
             };
         }
-        let fail = || format!("constraint #{} is not satisfied", step.constraint());
+        let fail = || SolveError::Unsatisfied {
+            constraint: step.constraint(),
+        };
         if let Some(assignment) = &step.assignment {
             let term = match assignment.side() {
                 0 | 1 => {
@@ -1396,7 +1432,7 @@ mod tests {
             assert_eq!(solution.b, [Fr::ONE, x]);
             assert_eq!(solution.c, [x * x, x * x]);
             assert_eq!(
-                plan.solve(&[x * x + Fr::ONE, x]).err().unwrap(),
+                plan.solve(&[x * x + Fr::ONE, x]).err().unwrap().to_string(),
                 "constraint #0 is not satisfied"
             );
             // Failure does not contaminate the next witness.
@@ -1587,12 +1623,12 @@ mod tests {
         }
         // The inverse of zero is zero, which X * inverse = 1 rejects.
         assert_eq!(
-            plan.solve(&[Fr::ZERO]).err().unwrap(),
+            plan.solve(&[Fr::ZERO]).err().unwrap().to_string(),
             "constraint #3 is not satisfied"
         );
         // Two bits do not hold four.
         assert_eq!(
-            plan.solve(&[Fr::from(4u64)]).err().unwrap(),
+            plan.solve(&[Fr::from(4u64)]).err().unwrap().to_string(),
             "constraint #2 is not satisfied"
         );
     }

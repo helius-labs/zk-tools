@@ -200,6 +200,12 @@ impl Prover {
         &self.metadata.key_sha256
     }
 
+    /// Delta in G2 of the key's verifying key, as gnark encodes it
+    /// (`RawBytes`), which the attester's digest commits to.
+    pub fn vk_delta_g2(&self) -> &[u8; 128] {
+        self.prover.vk_delta_g2()
+    }
+
     /// The kernel's solver image, for a host to cache beside the key.
     pub fn solver_image(&self) -> Option<Vec<u8>> {
         self.prover.solver_image()
@@ -239,10 +245,10 @@ impl Prover {
         let started = zopro_prover::zopro_core::time::Instant::now();
         let witness = self.witness(request)?;
         let witness_ms = started.elapsed().as_millis() as u64;
-        let proved = self
-            .prover
-            .prove(&witness)
-            .map_err(|e| Error::Prove(e.to_string()))?;
+        let proved = self.prover.prove(&witness).map_err(|e| match e {
+            zopro_prover::Error::Unsatisfied { constraint } => Error::Unsatisfied { constraint },
+            e => Error::Prove(e.to_string()),
+        })?;
         Ok(self.result(proved, witness_ms))
     }
 

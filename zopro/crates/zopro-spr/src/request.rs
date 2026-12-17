@@ -20,7 +20,9 @@ pub enum Error {
     /// `request does not match proving system`: the request's shape is not
     /// the key's.
     Shape,
-    /// The proof itself: the solver, the kernel, or verification.
+    /// The request does not satisfy the circuit's constraint `constraint`.
+    Unsatisfied { constraint: usize },
+    /// The proof itself: the kernel or verification.
     Prove(String),
 }
 
@@ -30,6 +32,9 @@ impl std::fmt::Display for Error {
             Self::Request => write!(f, "invalid proof request"),
             Self::Unsupported => write!(f, "unsupported proof request"),
             Self::Shape => write!(f, "request does not match proving system"),
+            Self::Unsatisfied { constraint } => {
+                write!(f, "constraint #{constraint} is not satisfied")
+            }
             Self::Prove(e) => write!(f, "{e}"),
         }
     }
