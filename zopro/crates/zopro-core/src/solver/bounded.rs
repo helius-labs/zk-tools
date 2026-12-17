@@ -20,7 +20,23 @@ fn mul(a: usize, b: usize) -> Option<usize> {
 fn reads_bound(plan: &Plan) -> Option<usize> {
     plan.ops.iter().try_fold(0usize, |maximum, op| {
         let count = match op {
-            Op::Hint(h) => h.input().len(),
+            Op::Hint(h) => plan.hint_inputs[h.inputs()]
+                .iter()
+                .try_fold(0usize, |acc, &r| add(acc, range_of(r).len()))?,
+            Op::RowLookup(rl) => {
+                let table_wires = match &plan.tables[rl.table as usize] {
+                    LookupTable::Const { .. } => 0,
+                    LookupTable::Dynamic { wires, .. } => wires.len(),
+                };
+                add(rl.index().len(), table_wires)?
+            }
+            Op::BatchInverse(bi) => plan.hint_inputs[bi.inputs()]
+                .iter()
+                .try_fold(0usize, |acc, &r| add(acc, range_of(r).len()))?,
+            Op::Bsb22Commit(c) => {
+                let cp = &plan.commitments[c.index as usize];
+                add(cp.public_committed.len(), cp.private_committed.len())?
+            }
             Op::Constraint(s) => {
                 let mut count = 0usize;
                 for sum in &plan.sums[s.sums()] {
@@ -52,6 +68,17 @@ fn each_write(plan: &Plan, op: &Op, mut f: impl FnMut(usize)) {
                 f(wire);
             }
         }
+        Op::RowLookup(rl) => {
+            for wire in rl.outputs() {
+                f(wire);
+            }
+        }
+        Op::BatchInverse(bi) => {
+            for wire in bi.outputs() {
+                f(wire);
+            }
+        }
+        Op::Bsb22Commit(c) => f(c.output_wire as usize),
         Op::Constraint(s) => {
             if let Some(a) = &s.assignment {
                 f(a.wire());

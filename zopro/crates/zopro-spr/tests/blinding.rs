@@ -14,6 +14,10 @@ fn transfer_2x2_proofs_differ() {
         return;
     };
     let path = Path::new(&keys).join("transfer_confidential_2_2.zopro");
+    if !path.exists() {
+        eprintln!("no {}: skipped", path.display());
+        return;
+    }
     let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
     let mut prover = Prover::load(&bytes).expect("load");
     let request = include_str!("fixtures/transfer-2x2.request.json");
@@ -38,4 +42,41 @@ fn transfer_2x2_proofs_differ() {
         second.prove_ms,
         prover.prover().has_gpu()
     );
+}
+
+#[test]
+fn transfer_confidential_eddsa_2x8_proofs_differ() {
+    let Ok(keys) = std::env::var("ZOPRO_KEYS_DIR") else {
+        eprintln!("set ZOPRO_KEYS_DIR: skipped");
+        return;
+    };
+    let path = Path::new(&keys).join("transfer_confidential_eddsa_2_8.zopro");
+    if !path.exists() {
+        eprintln!("no {}: skipped", path.display());
+        return;
+    }
+    let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let mut prover = Prover::load(&bytes).expect("load");
+    let request = include_str!("fixtures/confidential-eddsa-2x8.request.json");
+    let values = prover.witness(request).expect("witness");
+
+    let first = prover.prove(request).expect("prove");
+    let second = prover.prove(request).expect("prove");
+    assert_eq!(first.public_inputs, second.public_inputs);
+    for field in [
+        "ar",
+        "bs",
+        "krs",
+        "proofCommitment",
+        "proofCommitmentPok",
+    ] {
+        assert_ne!(
+            first.proof_json[field], second.proof_json[field],
+            "{field} is blinded afresh"
+        );
+    }
+    for result in [&first, &second] {
+        let proof = proof_json::from_json(&result.proof_json).expect("proof json");
+        assert!(prover.verify(&proof, &values[..1]));
+    }
 }

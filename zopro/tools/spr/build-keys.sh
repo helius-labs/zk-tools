@@ -27,13 +27,15 @@ bench="${CARGO_TARGET_DIR:-$zopro/target}/release/zopro-bench"
 python3 - "$gnark_lock" <<'PY' > "$work/list"
 import json, re, sys
 for name, entry in sorted(json.load(open(sys.argv[1]))["keys"].items()):
-    if re.fullmatch(r"(transfer_confidential_\d+_\d+|merge_\d+_1)\.key", name):
+    if re.fullmatch(r"(transfer_confidential_(eddsa_)?\d+_\d+|transfer_eddsa_ring_\d+_\d+|merge_\d+_1)\.key", name):
         print(name[:-4], entry["sha256"])
 PY
 while read -r name sha256; do
   if [[ -f "$out/$name.zopro" ]]; then continue; fi
   case "$name" in
     merge_*) n="${name#merge_}"; shape="merge-${n%_1}x1" ;;
+    transfer_confidential_eddsa_*) rest="${name#transfer_confidential_eddsa_}"; shape="confidential-eddsa-${rest%_*}x${rest##*_}" ;;
+    transfer_eddsa_ring_*) rest="${name#transfer_eddsa_ring_}"; shape="eddsa-ring-${rest%_*}x${rest##*_}" ;;
     *) rest="${name#transfer_confidential_}"; shape="${rest%_*}x${rest##*_}" ;;
   esac
   curl -sSf -o "$work/keys/$name.key" "$cdn/$prefix/$name.key"
@@ -52,15 +54,18 @@ gnark_lock, out, cdn = sys.argv[1:]
 gnark = json.load(open(gnark_lock))
 keys = {}
 for name, entry in sorted(gnark["keys"].items()):
-    if not re.fullmatch(r"(transfer_confidential_\d+_\d+|merge_\d+_1)\.key", name):
+    if not re.fullmatch(r"(transfer_confidential_(eddsa_)?\d+_\d+|transfer_eddsa_ring_\d+_\d+|merge_\d+_1)\.key", name):
         continue
     file = name[:-4] + ".zopro"
     data = open(os.path.join(out, file), "rb").read()
     # The metadata blob, after the 564-byte fixed part and the name's blob.
+    # Formats 3 and 4 use 8-byte (u64) blob lengths; format 2 uses 4-byte (u32).
+    fmt = int.from_bytes(data[16:20], "little")
+    prefix = 8 if fmt >= 3 else 4
     at = 564
-    at += 4 + int.from_bytes(data[at:at + 4], "little")
-    size = int.from_bytes(data[at:at + 4], "little")
-    if json.loads(data[at + 4:at + 4 + size]).get("keySha256") != entry["sha256"]:
+    at += prefix + int.from_bytes(data[at:at + prefix], "little")
+    size = int.from_bytes(data[at:at + prefix], "little")
+    if json.loads(data[at + prefix:at + prefix + size]).get("keySha256") != entry["sha256"]:
         sys.exit(f"{file} was not built from the pinned {name}")
     keys[name] = {"file": file, "size": len(data), "sha256": hashlib.sha256(data).hexdigest(), "key_sha256": entry["sha256"]}
 lock = {"prefix": gnark["prefix"], "baseUrl": f"{cdn}/{gnark['prefix']}/", "keys": keys}

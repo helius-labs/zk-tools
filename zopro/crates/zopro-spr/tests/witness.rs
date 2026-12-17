@@ -13,6 +13,12 @@ const REQUEST: &str = include_str!("fixtures/transfer-2x2.request.json");
 const WITNESS: &str = include_str!("fixtures/transfer-2x2.witness.json");
 const MERGE_REQUEST: &str = include_str!("fixtures/merge-24x1.request.json");
 const MERGE_WITNESS: &str = include_str!("fixtures/merge-24x1.witness.json");
+const EDDSA_CONFIDENTIAL_REQUEST: &str =
+    include_str!("fixtures/confidential-eddsa-2x8.request.json");
+const EDDSA_CONFIDENTIAL_WITNESS: &str =
+    include_str!("fixtures/confidential-eddsa-2x8.witness.json");
+const EDDSA_RING_REQUEST: &str = include_str!("fixtures/eddsa-ring-2x2.request.json");
+const EDDSA_RING_WITNESS: &str = include_str!("fixtures/eddsa-ring-2x2.witness.json");
 
 /// The golden witness, and its names: the key's.
 fn golden(witness: &str) -> (BTreeMap<String, String>, Vec<String>) {
@@ -49,6 +55,93 @@ fn merge_24x1_matches_the_go_witness() {
     let json = request::parse(MERGE_REQUEST).unwrap();
     let assignment = zopro_spr::test_support::merge(&json, Circuit::Merge, 24).unwrap();
     assert_matches(&assignment, MERGE_WITNESS);
+}
+
+#[test]
+fn transfer_confidential_eddsa_2x8_matches_the_go_witness() {
+    let json = request::parse(EDDSA_CONFIDENTIAL_REQUEST).unwrap();
+    let (_, names) = golden(EDDSA_CONFIDENTIAL_WITNESS);
+    let assignment = zopro_spr::test_support::transfer(
+        &json,
+        Circuit::TransferConfidentialEddsa,
+        2,
+        8,
+        &names,
+    )
+    .unwrap();
+    assert_matches(&assignment, EDDSA_CONFIDENTIAL_WITNESS);
+}
+
+#[test]
+fn transfer_eddsa_ring_2x2_matches_the_go_witness() {
+    let json = request::parse(EDDSA_RING_REQUEST).unwrap();
+    let (_, names) = golden(EDDSA_RING_WITNESS);
+    let assignment = zopro_spr::test_support::transfer(
+        &json,
+        Circuit::TransferAnonymousRingEddsa,
+        2,
+        2,
+        &names,
+    )
+    .unwrap();
+    assert_matches(&assignment, EDDSA_RING_WITNESS);
+}
+
+#[test]
+fn rejects_invalid_eddsa_requests() {
+    let conf = request::parse(EDDSA_CONFIDENTIAL_REQUEST).unwrap();
+    let (_, conf_names) = golden(EDDSA_CONFIDENTIAL_WITNESS);
+    let conf_ok = |json: &Value| {
+        zopro_spr::test_support::transfer(
+            json,
+            Circuit::TransferConfidentialEddsa,
+            2,
+            8,
+            &conf_names,
+        )
+        .is_ok()
+    };
+    assert!(conf_ok(&conf));
+
+    let mut short_pk = conf.clone();
+    short_pk["ownerPublicKey"] = "0x1234".into();
+    assert!(!conf_ok(&short_pk));
+
+    let mut short_sig = conf.clone();
+    short_sig["ownerSignature"] = format!("0x{}", "ab".repeat(63)).into();
+    assert!(!conf_ok(&short_sig));
+
+    let mut bad_hex = conf.clone();
+    bad_hex["ownerPublicKey"] = format!("0x{}", "zz".repeat(32)).into();
+    assert!(!conf_ok(&bad_hex));
+
+    let mut missing_low = conf.clone();
+    missing_low.as_object_mut().unwrap().remove("messageHashLow");
+    assert!(!conf_ok(&missing_low));
+
+    let mut extra_default = conf.clone();
+    extra_default["defaultOwnerPkHash"] = "0x0".into();
+    assert!(!conf_ok(&extra_default));
+
+    let ring = request::parse(EDDSA_RING_REQUEST).unwrap();
+    let (_, ring_names) = golden(EDDSA_RING_WITNESS);
+    let ring_ok = |json: &Value| {
+        zopro_spr::test_support::transfer(
+            json,
+            Circuit::TransferAnonymousRingEddsa,
+            2,
+            2,
+            &ring_names,
+        )
+        .is_ok()
+    };
+    assert!(ring_ok(&ring));
+    let mut missing_default = ring.clone();
+    missing_default
+        .as_object_mut()
+        .unwrap()
+        .remove("defaultOwnerPkHash");
+    assert!(!ring_ok(&missing_default));
 }
 
 #[test]

@@ -135,7 +135,7 @@ impl CpuBasisBuilder {
         };
         drop(z);
         let plan = solver::Plan::from_image(solver_image)?;
-        if !plan.matches(counts[0], counts[1], counts[2], n) {
+        if !plan.matches(counts[0], counts[1], counts[2], n, &[]) {
             return Err("solver/key mismatch".into());
         }
         let mut selected = BTreeSet::new();

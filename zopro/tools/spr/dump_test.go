@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	curve "github.com/consensys/gnark-crypto/ecc/bn254"
 	"github.com/consensys/gnark-crypto/ecc/bn254/fr"
 	"github.com/consensys/gnark/backend/groth16"
 	native "github.com/consensys/gnark/backend/groth16/bn254"
@@ -26,13 +27,15 @@ import (
 )
 
 // Zolana's gnark keys for zopro: ZOPRO_DUMP=dir ZOPRO_KEYS=<gnark keys>
-// ZOPRO_SHAPES=2x2,merge-24x1 writes each key's dump (zoprognark.Dump) to
-// dir/<shape>, with the key's Zolana metadata: its shape and the sha256 of
-// the key file, which proofs report. With ZOPRO_REQUESTS, a directory of
-// requests (transfer-<shape>.json, merge-<inputs>x1.json), it also writes the
-// request's witness (also by input name, witness.json) and public inputs and
-// times gnark's own proof at the GOMAXPROCS the test runs with; a raw proof
-// zopro wrote to dir/<shape>/proof is verified by gnark instead.
+// ZOPRO_SHAPES=2x2,merge-24x1,confidential-eddsa-2x8,eddsa-ring-2x2 writes
+// each key's dump (zoprognark.Dump) to dir/<shape>, with the key's Zolana
+// metadata: its shape and the sha256 of the key file, which proofs report.
+// With ZOPRO_REQUESTS, a directory of requests (transfer-<shape>.json,
+// merge-<inputs>x1.json, confidential-eddsa-<shape>.json,
+// eddsa-ring-<shape>.json), it also writes the request's witness (also by
+// input name, witness.json) and public inputs and times gnark's own proof at
+// the GOMAXPROCS the test runs with; a raw proof zopro wrote to
+// dir/<shape>/proof is verified by gnark instead.
 func TestZoproDump(t *testing.T) {
 	dir := os.Getenv("ZOPRO_DUMP")
 	if dir == "" {
@@ -49,13 +52,40 @@ func TestZoproDump(t *testing.T) {
 			continue
 		}
 		t.Run(shape, func(t *testing.T) {
-			merge := strings.HasPrefix(shape, "merge-")
-			bare := strings.TrimPrefix(shape, "merge-")
-			keyName := "transfer_confidential_" + strings.ReplaceAll(bare, "x", "_") + ".key"
-			requestName := "transfer-" + shape + ".json"
-			if merge {
+			var keyName, requestName string
+			var parseRequest func([]byte) (parameters, error)
+			switch {
+			case strings.HasPrefix(shape, "merge-"):
+				bare := strings.TrimPrefix(shape, "merge-")
 				keyName = "merge_" + strings.ReplaceAll(bare, "x", "_") + ".key"
 				requestName = shape + ".json"
+				parseRequest = func(data []byte) (parameters, error) {
+					p := new(mergeprover.MergeParameters)
+					return p, json.Unmarshal(data, p)
+				}
+			case strings.HasPrefix(shape, "confidential-eddsa-"):
+				bare := strings.TrimPrefix(shape, "confidential-eddsa-")
+				keyName = "transfer_confidential_eddsa_" + strings.ReplaceAll(bare, "x", "_") + ".key"
+				requestName = shape + ".json"
+				parseRequest = func(data []byte) (parameters, error) {
+					p := new(transfer.ConfidentialEddsaTransferParameters)
+					return p, json.Unmarshal(data, p)
+				}
+			case strings.HasPrefix(shape, "eddsa-ring-"):
+				bare := strings.TrimPrefix(shape, "eddsa-ring-")
+				keyName = "transfer_eddsa_ring_" + strings.ReplaceAll(bare, "x", "_") + ".key"
+				requestName = shape + ".json"
+				parseRequest = func(data []byte) (parameters, error) {
+					p := new(transfer.AnonymousEddsaTransferParameters)
+					return p, json.Unmarshal(data, p)
+				}
+			default:
+				keyName = "transfer_confidential_" + strings.ReplaceAll(shape, "x", "_") + ".key"
+				requestName = "transfer-" + shape + ".json"
+				parseRequest = func(data []byte) (parameters, error) {
+					p := new(transfer.TransferParameters)
+					return p, json.Unmarshal(data, p)
+				}
 			}
 			key, err := os.ReadFile(filepath.Join(keys, keyName))
 			if err != nil {
@@ -78,19 +108,9 @@ func TestZoproDump(t *testing.T) {
 			ps.ProvingKeySha256 = sha256.Sum256(key)
 			var w witness.Witness
 			if request != nil {
-				var params parameters
-				if merge {
-					p := new(mergeprover.MergeParameters)
-					if err := json.Unmarshal(request, p); err != nil {
-						t.Fatal(err)
-					}
-					params = p
-				} else {
-					p := new(transfer.TransferParameters)
-					if err := json.Unmarshal(request, p); err != nil {
-						t.Fatal(err)
-					}
-					params = p
+				params, err := parseRequest(request)
+				if err != nil {
+					t.Fatal(err)
 				}
 				w, err = assignmentWitness(params)
 				if err != nil {
@@ -177,11 +197,11 @@ func namedWitness(r1cs *cs.R1CS, values fr.Vector) ([]byte, error) {
 }
 
 // A proof as the Rust bench writes it: Ar, Krs and Bs in gnark's raw
-// big-endian encoding.
+// big-endian encoding, followed by any BSB22 commitments and CommitmentPok.
 func verifyZoproProof(t *testing.T, raw []byte, ps *common.TransferProofSystem, w witness.Witness) {
 	t.Helper()
-	if len(raw) != 64+64+128 {
-		t.Fatalf("a raw proof is 256 bytes, got %d", len(raw))
+	if len(raw) < 256 || (len(raw)-256)%64 != 0 || len(raw) == 256+64 {
+		t.Fatalf("unexpected raw proof length %d", len(raw))
 	}
 	var proof native.Proof
 	if _, err := proof.Ar.SetBytes(raw[:64]); err != nil {
@@ -190,8 +210,20 @@ func verifyZoproProof(t *testing.T, raw []byte, ps *common.TransferProofSystem, 
 	if _, err := proof.Krs.SetBytes(raw[64:128]); err != nil {
 		t.Fatalf("Krs: %v", err)
 	}
-	if _, err := proof.Bs.SetBytes(raw[128:]); err != nil {
+	if _, err := proof.Bs.SetBytes(raw[128:256]); err != nil {
 		t.Fatalf("Bs: %v", err)
+	}
+	if len(raw) > 256 {
+		n := (len(raw) - 256)/64 - 1
+		proof.Commitments = make([]curve.G1Affine, n)
+		for i := 0; i < n; i++ {
+			if _, err := proof.Commitments[i].SetBytes(raw[256+64*i : 256+64*(i+1)]); err != nil {
+				t.Fatalf("Commitment[%d]: %v", i, err)
+			}
+		}
+		if _, err := proof.CommitmentPok.SetBytes(raw[256+64*n : 256+64*(n+1)]); err != nil {
+			t.Fatalf("CommitmentPok: %v", err)
+		}
 	}
 	public, err := w.Public()
 	if err != nil {

@@ -15,7 +15,9 @@ is, for the application (`Prover::metadata`). Go callers that hold the
 objects call `zoprognark.Dump(dir, r1cs, pk, vk, metadata)` and pack the
 directory with `zopro-bench pack <dir> <name> <out>`.
 
-A circuit the kernel cannot prove alone fails here: commitments (gnark's
-range-check API commits), or hints other than gnark's `InvZeroHint` and
-`bits.nBits`. `go test .` dumps a small circuit; with `ZOPRO_CUBIC=<dir>` it
-writes zopro-prover's test fixture there.
+A circuit the kernel cannot prove alone fails here (unsupported blueprints or
+unregistered hints). Supports BSB22 Pedersen commitments,
+`BlueprintBatchInverse`, gnark's `InvZeroHint`/`bits.nBits`/`Randomize`, and
+Zolana's Ed25519/SHA-512/nonnative/lookup hints. `go test .` dumps small
+circuits (`cubic` and `committed`); with `ZOPRO_CUBIC=<dir>` or
+`ZOPRO_COMMITTED=<dir>` it writes zopro-prover's test fixtures there.

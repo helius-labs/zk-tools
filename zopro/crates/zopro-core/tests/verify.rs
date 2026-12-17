@@ -26,15 +26,15 @@ fn verifies_the_kernels_proof() {
     for damaged in [
         Proof {
             ar: (proof.ar.to_projective() + zopro_bn254::G1Affine::GENERATOR).to_affine(),
-            ..proof
+            ..proof.clone()
         },
         Proof {
             krs: (proof.krs.to_projective() + zopro_bn254::G1Affine::GENERATOR).to_affine(),
-            ..proof
+            ..proof.clone()
         },
         Proof {
             bs: (proof.bs.to_projective() + zopro_bn254::G2Affine::GENERATOR).to_affine(),
-            ..proof
+            ..proof.clone()
         },
     ] {
         assert!(!key.verify(&damaged, &[public]));

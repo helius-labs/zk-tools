@@ -2,14 +2,20 @@
 //! the client checks every proof it hands out, and encodes it as gnark's
 //! verifier and the chain read it.
 use zopro_bn254::{
-    pairing::{final_exponentiation_with_packing, multi_miller_loop, pairing, G2Prepared},
+    pairing::{
+        final_exponentiation_with_packing, multi_miller_loop, pairing, pairing_product_is_one,
+        G2Prepared,
+    },
     Fq, Fq12, Fq2, Fr, G1Affine, G1Projective, G2Affine,
 };
 
 #[cfg(test)]
 use zopro_bn254::pairing::final_exponentiation;
 
-use crate::decompress::{coordinate, largest, largest2};
+use crate::{
+    bsb22,
+    decompress::{coordinate, largest, largest2},
+};
 
 /// gnark's point flags in a compressed encoding's first byte.
 const SMALLEST: u8 = 0b10 << 6;
@@ -80,6 +86,13 @@ pub fn compress_g2(point: &G2Affine) -> [u8; 64] {
     out
 }
 
+/// One Pedersen commitment verifying key (`pedersen.VerifyingKey`), prepared.
+#[derive(Clone)]
+struct CommitmentVerifyingKey {
+    g: G2Prepared,
+    g_sigma_neg: G2Prepared,
+}
+
 /// A Groth16 verifying key as gnark serializes it (`WriteRawTo`, points
 /// uncompressed), with the pairings of its fixed points prepared.
 #[derive(Clone)]
@@ -91,10 +104,17 @@ pub struct VerifyingKey {
     /// Delta in G2 as the key encodes it: x.c1, x.c0, y.c1, y.c0, each 32
     /// bytes big-endian (gnark's `RawBytes`).
     delta2_raw: [u8; 128],
-    /// The public inputs' points, the constant one's first.
+    /// The public inputs' points (ONE first), followed by any BSB22
+    /// commitment wires' points.
     k: Vec<G1Affine>,
-    /// Fixed-base windows, excluding the constant input.
+    /// Fixed-base windows, excluding the constant input (only when no
+    /// commitments are present).
     k_windows: Option<Vec<G1Affine>>,
+    /// Public / earlier-commitment wire indices hashed into each commitment
+    /// challenge (`PublicAndCommitmentCommitted`, 1-based into public witness).
+    public_committed: Vec<Vec<usize>>,
+    /// One Pedersen verifying key per BSB22 commitment.
+    commitment_keys: Vec<CommitmentVerifyingKey>,
     packed_final_exponentiation: bool,
 }
 
@@ -115,13 +135,28 @@ pub fn fixed_points(bytes: &[u8]) -> Result<crate::groth16::FixedPoints, &'stati
 
 impl VerifyingKey {
     /// From gnark's raw encoding: alpha, beta (G1), beta, gamma (G2), delta
-    /// (G1), delta (G2), the K points (a big-endian count), then the
-    /// commitment lists, which must be empty: the circuits commit to
-    /// nothing.
+    /// (G1), delta (G2), the K points (a big-endian count),
+    /// `PublicAndCommitmentCommitted` (`[][]uint64`), and the Pedersen
+    /// commitment verifying keys.
     pub fn decode_raw(bytes: &[u8]) -> Result<Self, &'static str> {
         let short = "verifying key too short";
         let g1 = |at: usize| bytes.get(at..at + 64).ok_or(short).and_then(raw_g1);
         let g2 = |at: usize| bytes.get(at..at + 128).ok_or(short).and_then(raw_g2);
+        let read_u32 = |at: &mut usize| -> Result<usize, &'static str> {
+            let v = u32::from_be_bytes(
+                bytes.get(*at..*at + 4).ok_or(short)?.try_into().unwrap(),
+            ) as usize;
+            *at += 4;
+            Ok(v)
+        };
+        let read_u64 = |at: &mut usize| -> Result<usize, &'static str> {
+            let v = u64::from_be_bytes(
+                bytes.get(*at..*at + 8).ok_or(short)?.try_into().unwrap(),
+            );
+            *at += 8;
+            usize::try_from(v).map_err(|_| "verifying key wire index overflow")
+        };
+
         let alpha = g1(0)?;
         let _beta = g1(64)?;
         let beta2 = g2(128)?;
@@ -129,30 +164,68 @@ impl VerifyingKey {
         let _delta = g1(384)?;
         let delta2 = g2(448)?;
         let delta2_raw: [u8; 128] = bytes.get(448..576).ok_or(short)?.try_into().unwrap();
-        let count =
-            u32::from_be_bytes(bytes.get(576..580).ok_or(short)?.try_into().unwrap()) as usize;
+        let mut at = 576;
+        let count = read_u32(&mut at)?;
         let mut k = Vec::with_capacity(count);
-        let mut at = 580;
         for _ in 0..count {
             k.push(g1(at)?);
             at += 64;
         }
-        let committed = u32::from_be_bytes(bytes.get(at..at + 4).ok_or(short)?.try_into().unwrap());
-        let commitment_keys =
-            u32::from_be_bytes(bytes.get(at + 4..at + 8).ok_or(short)?.try_into().unwrap());
-        if committed != 0 || commitment_keys != 0 {
-            return Err("a verifying key with commitments");
+        let n_committed = read_u32(&mut at)?;
+        let mut public_committed = Vec::with_capacity(n_committed);
+        for _ in 0..n_committed {
+            let inner = read_u32(&mut at)?;
+            let mut list = Vec::with_capacity(inner);
+            for _ in 0..inner {
+                list.push(read_u64(&mut at)?);
+            }
+            public_committed.push(list);
         }
-        if at + 8 != bytes.len() {
+        let n_commitment_keys = read_u32(&mut at)?;
+        if n_commitment_keys != n_committed {
+            return Err("verifying key commitment count mismatch");
+        }
+        let mut commitment_keys = Vec::with_capacity(n_commitment_keys);
+        let mut first_g: Option<G2Affine> = None;
+        for _ in 0..n_commitment_keys {
+            let g = g2(at)?;
+            at += 128;
+            let g_sigma_neg = g2(at)?;
+            at += 128;
+            if let Some(expected) = first_g {
+                if g != expected {
+                    return Err("verifying key commitment G2 mismatch");
+                }
+            } else {
+                first_g = Some(g);
+            }
+            commitment_keys.push(CommitmentVerifyingKey {
+                g: G2Prepared::new(&g),
+                g_sigma_neg: G2Prepared::new(&g_sigma_neg),
+            });
+        }
+        if at != bytes.len() {
             return Err("verifying key with trailing bytes");
         }
-        if k.is_empty() {
+        if k.len() <= n_commitment_keys {
             return Err("verifying key without public inputs");
         }
-        let k_windows = (k.len() <= 17 && crate::simd::cpu_option("ZOPRO_CPU_PREPARE_PUBLIC"))
-            .then(|| prepare_public_windows(&k[1..]));
+        let nb_public_vars = k.len() - n_commitment_keys;
+        for (i, list) in public_committed.iter().enumerate() {
+            for &idx in list {
+                if idx == 0 || idx >= nb_public_vars + i {
+                    return Err("verifying key committed wire out of range");
+                }
+            }
+        }
+        let k_windows = (commitment_keys.is_empty()
+            && k.len() <= 17
+            && crate::simd::cpu_option("ZOPRO_CPU_PREPARE_PUBLIC"))
+        .then(|| prepare_public_windows(&k[1..]));
         Ok(Self {
             k_windows,
+            public_committed,
+            commitment_keys,
             packed_final_exponentiation: false,
             negative_alpha_beta: pairing(&-alpha, &beta2),
             gamma2: G2Prepared::new(&gamma2),
@@ -167,9 +240,15 @@ impl VerifyingKey {
         &self.delta2_raw
     }
 
-    /// The public inputs the key expects, the constant one apart.
+    /// The public inputs the key expects, the constant one and commitment
+    /// wires apart.
     pub fn public_inputs(&self) -> usize {
-        self.k.len() - 1
+        self.k.len() - 1 - self.commitment_keys.len()
+    }
+
+    /// The number of BSB22 Pedersen commitments this key expects.
+    pub fn commitments(&self) -> usize {
+        self.commitment_keys.len()
     }
 
     fn public_point(&self, public: &[Fr]) -> G1Affine {
@@ -199,6 +278,10 @@ impl VerifyingKey {
     ) -> Result<Option<Proof>, E> {
         if public.len() != self.public_inputs() {
             return Ok(None);
+        }
+        if !self.commitment_keys.is_empty() {
+            let proof = generate()?;
+            return Ok(self.verify(&proof, public).then_some(proof));
         }
         let public_term = || multi_miller_loop(&[(self.public_point(public), &self.gamma2)]);
         let proof_terms = |proof: Proof| {
@@ -233,12 +316,88 @@ impl VerifyingKey {
     }
 
     /// Whether `proof` proves `public`: e(Ar, Bs) = e(alpha, beta)
-    /// e(sum of the inputs' K, gamma) e(Krs, delta).
+    /// e(sum of the inputs' K + commitments, gamma) e(Krs, delta), plus the
+    /// BSB22 Pedersen proof-of-knowledge pairing check when the key has
+    /// commitments.
     pub fn verify(&self, proof: &Proof, public: &[Fr]) -> bool {
-        if public.len() != self.public_inputs() {
+        if public.len() != self.public_inputs()
+            || proof.commitments.len() != self.commitment_keys.len()
+        {
             return false;
         }
-        let inputs = self.public_point(public);
+        let g1_valid = |p: &G1Affine| p.is_identity() || p.is_on_curve();
+        if !g1_valid(&proof.ar)
+            || !g1_valid(&proof.krs)
+            || !(proof.bs.is_identity() || (proof.bs.is_on_curve() && proof.bs.is_in_subgroup()))
+        {
+            return false;
+        }
+        let inputs = if self.commitment_keys.is_empty() {
+            self.public_point(public)
+        } else {
+            for c in &proof.commitments {
+                if !g1_valid(c) {
+                    return false;
+                }
+            }
+            if !g1_valid(&proof.commitment_pok) {
+                return false;
+            }
+            let mut all_public = Vec::with_capacity(public.len() + self.commitment_keys.len());
+            all_public.extend_from_slice(public);
+            let mut commitments_serialized = Vec::with_capacity(32 * self.commitment_keys.len());
+            for (i, committed_public) in self.public_committed.iter().enumerate() {
+                let mut preimage = Vec::with_capacity(64 + 32 * committed_public.len());
+                preimage.extend_from_slice(&bsb22::raw_g1_bytes(&proof.commitments[i]));
+                for &idx in committed_public {
+                    let Some(val) = all_public.get(idx - 1) else {
+                        return false;
+                    };
+                    preimage.extend_from_slice(&val.to_be_bytes());
+                }
+                let res = bsb22::hash_to_fr(&preimage, bsb22::COMMITMENT_DST);
+                all_public.push(res);
+                commitments_serialized.extend_from_slice(&res.to_be_bytes());
+            }
+            let pok_ok = if self.commitment_keys.len() == 1 {
+                pairing_product_is_one(&[
+                    (proof.commitments[0], &self.commitment_keys[0].g_sigma_neg),
+                    (proof.commitment_pok, &self.commitment_keys[0].g),
+                ])
+            } else {
+                let challenge = bsb22::hash_to_fr(&commitments_serialized, bsb22::FOLD_DST);
+                let mut pairs: Vec<(G1Affine, &G2Prepared)> =
+                    Vec::with_capacity(self.commitment_keys.len() + 1);
+                let mut power = Fr::ONE;
+                for (i, (c, ck)) in proof
+                    .commitments
+                    .iter()
+                    .zip(&self.commitment_keys)
+                    .enumerate()
+                {
+                    let scaled = if i == 0 {
+                        *c
+                    } else {
+                        c.mul(&power).to_affine()
+                    };
+                    pairs.push((scaled, &ck.g_sigma_neg));
+                    power *= challenge;
+                }
+                pairs.push((proof.commitment_pok, &self.commitment_keys[0].g));
+                pairing_product_is_one(&pairs)
+            };
+            if !pok_ok {
+                return false;
+            }
+            let mut scalars = Vec::with_capacity(self.k.len());
+            scalars.push(Fr::ONE);
+            scalars.extend_from_slice(&all_public);
+            let mut acc = zopro_bn254::curve::msm(&self.k, &scalars);
+            for c in &proof.commitments {
+                acc += c.to_projective();
+            }
+            acc.to_affine()
+        };
         let bs = G2Prepared::new(&proof.bs);
         let pairs = [
             (-proof.ar, &bs),
@@ -307,50 +466,97 @@ fn public_inputs_prepared(constant: G1Affine, windows: &[G1Affine], public: &[Fr
     result.to_affine()
 }
 
-/// A Groth16 proof's three points.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// A Groth16 proof's three points, plus optional BSB22 Pedersen commitments
+/// and their batched proof of knowledge.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Proof {
     pub ar: G1Affine,
     pub bs: G2Affine,
     pub krs: G1Affine,
+    pub commitments: Vec<G1Affine>,
+    pub commitment_pok: G1Affine,
 }
 
 impl Proof {
-    /// From `groth16::assemble`'s 256 bytes: Ar, Krs (x, y) then Bs (x.c1,
-    /// x.c0, y.c1, y.c0), big endian.
+    /// From `groth16::assemble`: 256 bytes (Ar, Krs, Bs) when there are no
+    /// commitments, or `256 + 64 * (m + 1)` bytes with `m >= 1` commitments
+    /// and the commitment proof of knowledge appended in big-endian `x || y`.
     pub fn from_raw(bytes: &[u8]) -> Result<Self, &'static str> {
-        if bytes.len() != 256 {
-            return Err("a raw proof is 256 bytes");
+        if bytes.len() < 256 || !(bytes.len() - 256).is_multiple_of(64) {
+            return Err("invalid raw proof length");
         }
+        let extra = (bytes.len() - 256) / 64;
+        if extra == 1 {
+            return Err("raw proof with commitment missing pok");
+        }
+        let ar = raw_g1(&bytes[..64])?;
+        let krs = raw_g1(&bytes[64..128])?;
+        let bs = raw_g2(&bytes[128..256])?;
+        let (commitments, commitment_pok) = if extra == 0 {
+            (Vec::new(), G1Affine::IDENTITY)
+        } else {
+            let n = extra - 1;
+            let mut commitments = Vec::with_capacity(n);
+            for i in 0..n {
+                commitments.push(raw_g1(&bytes[256 + 64 * i..256 + 64 * (i + 1)])?);
+            }
+            let pok = raw_g1(&bytes[256 + 64 * n..256 + 64 * (n + 1)])?;
+            (commitments, pok)
+        };
         Ok(Self {
-            ar: raw_g1(&bytes[..64])?,
-            krs: raw_g1(&bytes[64..128])?,
-            bs: raw_g2(&bytes[128..256])?,
+            ar,
+            bs,
+            krs,
+            commitments,
+            commitment_pok,
         })
     }
 
-    /// `from_raw`'s 256 bytes.
+    /// `from_raw`'s bytes: 256 bytes without commitments, or
+    /// `256 + 64 * (commitments.len() + 1)` bytes with them.
     pub fn to_raw(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(256);
+        let extra = if self.commitments.is_empty() {
+            0
+        } else {
+            64 * (self.commitments.len() + 1)
+        };
+        let mut out = Vec::with_capacity(256 + extra);
         for v in [&self.ar.x, &self.ar.y, &self.krs.x, &self.krs.y] {
             be(v, &mut out);
         }
         for v in [&self.bs.x.c1, &self.bs.x.c0, &self.bs.y.c1, &self.bs.y.c0] {
             be(v, &mut out);
         }
+        if !self.commitments.is_empty() {
+            for c in &self.commitments {
+                be(&c.x, &mut out);
+                be(&c.y, &mut out);
+            }
+            be(&self.commitment_pok.x, &mut out);
+            be(&self.commitment_pok.y, &mut out);
+        }
         out
     }
 
     /// gnark's compressed proof (`Proof.WriteTo`): Ar, Bs, Krs compressed,
-    /// no commitments (a zero count) and the commitment proof of knowledge
-    /// at infinity: 164 bytes.
+    /// the commitment count and compressed commitments, and the commitment
+    /// proof of knowledge (infinity when there are no commitments):
+    /// `164 + 32 * commitments.len()` bytes.
     pub fn to_gnark(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(164);
+        let mut out = Vec::with_capacity(164 + 32 * self.commitments.len());
         out.extend_from_slice(&compress_g1(&self.ar));
         out.extend_from_slice(&compress_g2(&self.bs));
         out.extend_from_slice(&compress_g1(&self.krs));
-        out.extend_from_slice(&0u32.to_be_bytes());
-        out.extend_from_slice(&compress_g1(&G1Affine::IDENTITY));
+        out.extend_from_slice(&(self.commitments.len() as u32).to_be_bytes());
+        for c in &self.commitments {
+            out.extend_from_slice(&compress_g1(c));
+        }
+        let pok = if self.commitments.is_empty() {
+            G1Affine::IDENTITY
+        } else {
+            self.commitment_pok
+        };
+        out.extend_from_slice(&compress_g1(&pok));
         out
     }
 }
@@ -472,9 +678,9 @@ mod overlap_tests {
             let caller = std::thread::current().id();
             let result = key.verify_during_generation(&[input], || {
                 assert_eq!(std::thread::current().id(), caller);
-                Ok::<_, ()>(proof)
+                Ok::<_, ()>(proof.clone())
             });
-            assert_eq!(result, Ok(Some(proof)));
+            assert_eq!(result, Ok(Some(proof.clone())));
         }
         for (workers, packed) in [(1, false), (4, false), (1, true), (4, true)] {
             let mut key = key.clone();
@@ -488,25 +694,27 @@ mod overlap_tests {
                     key.verify_during_generation(inputs, || Ok::<_, ()>(p))
                         .unwrap()
                 };
-                let (correct, altered) =
-                    rayon::join(|| run(&[input], proof), || run(&[input + Fr::ONE], proof));
-                assert_eq!(correct, Some(proof));
+                let (correct, altered) = rayon::join(
+                    || run(&[input], proof.clone()),
+                    || run(&[input + Fr::ONE], proof.clone()),
+                );
+                assert_eq!(correct, Some(proof.clone()));
                 assert_eq!(altered, None);
                 assert!(key.verify(&proof, &[input]));
                 assert!(!key.verify(&proof, &[input + Fr::ONE]));
-                assert_eq!(run(&[], proof), None);
+                assert_eq!(run(&[], proof.clone()), None);
                 for p in [
                     Proof {
                         ar: (proof.ar.to_projective() + G1Affine::GENERATOR).to_affine(),
-                        ..proof
+                        ..proof.clone()
                     },
                     Proof {
                         bs: (proof.bs.to_projective() + G2Affine::GENERATOR).to_affine(),
-                        ..proof
+                        ..proof.clone()
                     },
                     Proof {
                         krs: (proof.krs.to_projective() + G1Affine::GENERATOR).to_affine(),
-                        ..proof
+                        ..proof.clone()
                     },
                 ] {
                     assert_eq!(run(&[input], p), None);

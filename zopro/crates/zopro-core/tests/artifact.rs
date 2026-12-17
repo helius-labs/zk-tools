@@ -23,6 +23,10 @@ fn packs_loads_and_proves() {
         return;
     };
     let dir = Path::new(&dump).join("2x2");
+    if !dir.exists() {
+        eprintln!("no 2x2 dump: skipped");
+        return;
+    }
     let dump = Dump::read(&dir).expect("dump");
     let bytes = pack(&dump.parts("transfer_confidential_2_2")).expect("pack");
     eprintln!("zopro key: {} bytes", bytes.len());

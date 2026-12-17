@@ -7,10 +7,13 @@
 
 #[cfg(zopro_bounded_schedule)]
 mod bounded;
-use zopro_bn254::Fr;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::ops::Range;
+use zopro_bn254::{Fr, G1Affine};
+
+use crate::hints::{self, HintKind};
+use crate::CommitmentKey;
 
 // Interning a wide circuit's prefixes hashes millions of small keys; the
 // standard map's SipHash is most of that time. Keys here are not chosen by
@@ -335,6 +338,7 @@ fn range_of((start, end): (u32, u32)) -> Range<usize> {
 // version wrote.
 const IMAGE_MAGIC: usize = 0x3150_535a;
 pub(crate) const IMAGE_VERSION: usize = 2;
+const IMAGE_VERSION_V3: usize = 3;
 const DAMAGED_IMAGE: &str = "damaged solver image";
 
 // A cursor over a solver image's little-endian words.
@@ -360,33 +364,93 @@ impl Reader<'_> {
         Ok(out)
     }
 }
-// The first word of a hint record; a constraint record starts with its ID.
+// Sentinel first words of non-constraint records in a solver program.
+const BATCH_INVERSE_RECORD: usize = (u32::MAX - 1) as usize;
 const HINT_RECORD: usize = u32::MAX as usize;
+const KIND_BSB22_COMMITMENT: usize = 2;
+const KIND_ROW_LOOKUP: usize = 5;
 
-// The gnark hints the plan evaluates, by the kind the bridge encodes.
-#[derive(Clone, Copy)]
-enum HintKind {
-    // constraint/solver.InvZeroHint: the inverse, and zero for zero.
-    InvZero,
-    // std/math/bits.nBits: the low bits of the input, least significant first.
-    Bits,
+pub(crate) struct CommitmentPlan {
+    pub(crate) commitment_wire: u32,
+    pub(crate) public_committed: Vec<u32>,
+    pub(crate) private_committed: Vec<u32>,
 }
+
+enum LookupTable {
+    Const {
+        nb_rows: u32,
+        nb_cols: u32,
+        values: Vec<Fr>,
+    },
+    Dynamic {
+        nb_rows: u32,
+        nb_cols: u32,
+        exprs: Vec<(u32, u32)>,
+        wires: Vec<u32>,
+    },
+}
+
+impl LookupTable {
+    fn nb_cols(&self) -> usize {
+        match self {
+            Self::Const { nb_cols, .. } | Self::Dynamic { nb_cols, .. } => *nb_cols as usize,
+        }
+    }
+}
+
 struct Hint {
     kind: HintKind,
-    input: (u32, u32),
+    /// Range into `Plan::hint_inputs`.
+    inputs: (u32, u32),
     outputs: (u32, u32),
 }
 impl Hint {
-    fn input(&self) -> Range<usize> {
-        range_of(self.input)
+    fn inputs(&self) -> Range<usize> {
+        range_of(self.inputs)
     }
     fn outputs(&self) -> Range<usize> {
         range_of(self.outputs)
     }
 }
+
+struct RowLookup {
+    table: u32,
+    index: (u32, u32),
+    outputs: (u32, u32),
+}
+impl RowLookup {
+    fn index(&self) -> Range<usize> {
+        range_of(self.index)
+    }
+    fn outputs(&self) -> Range<usize> {
+        range_of(self.outputs)
+    }
+}
+
+struct BatchInverse {
+    inputs: (u32, u32),
+    outputs: (u32, u32),
+}
+impl BatchInverse {
+    fn inputs(&self) -> Range<usize> {
+        range_of(self.inputs)
+    }
+    fn outputs(&self) -> Range<usize> {
+        range_of(self.outputs)
+    }
+}
+
+struct Bsb22Commit {
+    index: u32,
+    output_wire: u32,
+}
+
 enum Op {
     Constraint(Step),
     Hint(Hint),
+    RowLookup(RowLookup),
+    BatchInverse(BatchInverse),
+    Bsb22Commit(Bsb22Commit),
 }
 pub(crate) struct Plan {
     n_wires: usize,
@@ -394,9 +458,15 @@ pub(crate) struct Plan {
     pub(crate) n_public: usize,
     pub(crate) a_indices: Vec<u32>,
     pub(crate) b_indices: Vec<u32>,
+    /// Explicit K wire indices (v3), or `None` (v2: `n_public..n_wires`).
+    pub(crate) k_indices: Option<Vec<u32>>,
+    pub(crate) commitments: Vec<CommitmentPlan>,
+    tables: Vec<LookupTable>,
     coefficients: Vec<Fr>,
     inverses: Inverses,
     terms: Vec<Term>,
+    /// Ranges into `terms`, referenced by multi-input hints and batch inverses.
+    hint_inputs: Vec<(u32, u32)>,
     sums: super::Store<Sum>,
     /// The stored sums' slots, after the wires in the solution's vector.
     n_slots: usize,
@@ -437,6 +507,7 @@ struct View {
     a: *mut Fr,
     b: *mut Fr,
     c: *mut Fr,
+    commitments: *mut G1Affine,
 }
 // SAFETY: see View; the schedule keeps every write disjoint and ordered
 // before its reads.
@@ -541,7 +612,9 @@ fn producer_before(producer: &[u32], wire: usize, op: usize) -> Option<usize> {
 pub enum SolveError {
     /// The witness does not satisfy the circuit's constraint `constraint`.
     Unsatisfied { constraint: usize },
-    /// Anything else: a witness of the wrong size, a failed kernel.
+    /// The witness or a hint failed on the CPU before any GPU work ran.
+    Witness(String),
+    /// Anything else: a failed kernel or GPU compute error.
     Failed(String),
 }
 
@@ -551,7 +624,7 @@ impl std::fmt::Display for SolveError {
             Self::Unsatisfied { constraint } => {
                 write!(f, "constraint #{constraint} is not satisfied")
             }
-            Self::Failed(message) => f.write_str(message),
+            Self::Witness(message) | Self::Failed(message) => f.write_str(message),
         }
     }
 }
@@ -607,6 +680,33 @@ pub(crate) struct Solution {
     pub(crate) a: Vec<Fr>,
     pub(crate) b: Vec<Fr>,
     pub(crate) c: Vec<Fr>,
+    pub(crate) commitments: Vec<G1Affine>,
+    pub(crate) commitment_pok: G1Affine,
+}
+
+impl Plan {
+    /// Gathers the K MSM scalars from `w`.
+    pub(crate) fn k_scalars(&self, w: &[Fr]) -> Vec<Fr> {
+        match &self.k_indices {
+            None => w[self.n_public..].to_vec(),
+            Some(indices) => indices.iter().map(|&i| w[i as usize]).collect(),
+        }
+    }
+
+    /// True when this plan uses only legacy v2 image features (so `image()`
+    /// writes the compact v2 layout with zero commitments and tables).
+    fn is_v2_image(&self) -> bool {
+        self.k_indices.is_none()
+            && self.commitments.is_empty()
+            && self.tables.is_empty()
+            && self.ops.iter().all(|op| match op {
+                Op::Constraint(_) => true,
+                Op::Hint(h) => {
+                    matches!(h.kind, HintKind::InvZero | HintKind::Bits) && h.inputs().len() == 1
+                }
+                Op::RowLookup(_) | Op::BatchInverse(_) | Op::Bsb22Commit(_) => false,
+            })
+    }
 }
 
 #[cfg_attr(target_arch = "wasm32", allow(dead_code))]
@@ -712,7 +812,9 @@ impl Plan {
         Ok(plan)
     }
 
-    /// The plan from the program's `len` bytes as `words`.
+    /// The plan from the program's `len` bytes as `words`. Supports v2
+    /// (existing non-commitment keys) and v3 (BSB22 commitments,
+    /// BlueprintBatchInverse, deduplicated lookup tables, multi-input hints).
     fn build(
         len: usize,
         words: impl Iterator<Item = u32>,
@@ -721,16 +823,11 @@ impl Plan {
         if !coefficients.len().is_multiple_of(32) {
             return Err("invalid solver encoding");
         }
-        struct Program(usize);
-        impl Program {
-            fn len(&self) -> usize {
-                self.0
-            }
-        }
-        let program = Program(len);
+        let program_len = len;
         let mut words = words.map(|v| v as usize);
         let mut read = || words.next().ok_or("truncated solver program");
-        if read()? != 2 {
+        let version = read()?;
+        if version != 2 && version != 3 {
             return Err("unsupported solver program version");
         }
         let n_wires = read()?;
@@ -738,36 +835,109 @@ impl Plan {
         let n_public = read()?;
         let n_constraints = read()?;
         let n_hints = read()?;
-        let n_a = read()?;
-        let n_b = read()?;
-        // Bound all allocations by the supplied encoding. Every internal wire
-        // needs its own constraint, and every record occupies at least 4 words.
+        let (n_batch_inverses, n_a, n_b, n_k, n_commitments, n_tables) = if version == 2 {
+            (0, read()?, read()?, 0, 0, 0)
+        } else {
+            (read()?, read()?, read()?, read()?, read()?, read()?)
+        };
         if n_public == 0
             || n_public > n_inputs
             || n_inputs > n_wires
-            || n_wires - n_inputs > n_constraints
-            || n_constraints > program.len() / 16
-            || n_hints > program.len() / 32
-            || n_inputs > program.len() / 4
+            || n_constraints > program_len / 16
+            || n_hints > program_len / 16
+            || n_batch_inverses > program_len / 16
+            || n_inputs > program_len / 4
+            || n_commitments > program_len / 12
+            || n_tables > program_len / 8
         {
             return Err("invalid solver dimensions");
         }
-        let mut indices = |n: usize| -> Result<Vec<u32>, &'static str> {
-            if n > n_wires || n > program.len() / 4 {
+        if version == 2 && n_wires - n_inputs > n_constraints {
+            return Err("invalid solver dimensions");
+        }
+        let read_sorted_indices = |read: &mut dyn FnMut() -> Result<usize, &'static str>,
+                                   n: usize,
+                                   min: usize|
+         -> Result<Vec<u32>, &'static str> {
+            if n > n_wires || n > program_len / 4 {
                 return Err("invalid solver index count");
             }
             let mut out = Vec::with_capacity(n);
             for _ in 0..n {
                 let index = read()?;
-                if index >= n_wires || out.last().is_some_and(|previous| *previous as usize >= index) {
+                if index < min
+                    || index >= n_wires
+                    || out
+                        .last()
+                        .is_some_and(|previous| *previous as usize >= index)
+                {
                     return Err("invalid solver wire index");
                 }
                 out.push(index as u32);
             }
             Ok(out)
         };
-        let a_indices = indices(n_a)?;
-        let b_indices = indices(n_b)?;
+        let a_indices = read_sorted_indices(&mut read, n_a, 0)?;
+        let b_indices = read_sorted_indices(&mut read, n_b, 0)?;
+        let k_indices = if version == 3 {
+            Some(read_sorted_indices(&mut read, n_k, n_public)?)
+        } else {
+            None
+        };
+
+        let mut commitments = Vec::with_capacity(n_commitments);
+        let mut excluded = if version == 3 {
+            vec![false; n_wires]
+        } else {
+            Vec::new()
+        };
+        for _ in 0..n_commitments {
+            let commitment_wire = read()?;
+            if commitment_wire < n_public || commitment_wire >= n_wires || excluded[commitment_wire]
+            {
+                return Err("invalid commitment wire");
+            }
+            excluded[commitment_wire] = true;
+            let n_pub = read()?;
+            if n_pub > n_wires || n_pub > program_len / 4 {
+                return Err("invalid public committed count");
+            }
+            let mut public_committed = Vec::with_capacity(n_pub);
+            for _ in 0..n_pub {
+                let w = read()?;
+                if w == 0 || w >= n_wires {
+                    return Err("invalid public committed wire");
+                }
+                public_committed.push(w as u32);
+            }
+            let n_priv = read()?;
+            let private_committed = read_sorted_indices(&mut read, n_priv, n_public)?;
+            for &w in &private_committed {
+                if excluded[w as usize] {
+                    return Err("duplicate committed wire");
+                }
+                excluded[w as usize] = true;
+            }
+            commitments.push(CommitmentPlan {
+                commitment_wire: commitment_wire as u32,
+                public_committed,
+                private_committed,
+            });
+        }
+        if let Some(k) = &k_indices {
+            let mut k_seen = 0usize;
+            for &w in k {
+                if excluded[w as usize] {
+                    return Err("K index overlaps committed wire");
+                }
+                excluded[w as usize] = true;
+                k_seen += 1;
+            }
+            if k_seen != k.len() || excluded[n_public..].contains(&false) {
+                return Err("K indices do not partition private wires");
+            }
+        }
+
         let mut coefficients = super::frs(coefficients);
         if coefficients.len() < 5
             || coefficients[..5] != [Fr::ZERO, Fr::ONE, Fr::from(2u64), -Fr::ONE, -Fr::from(2u64)]
@@ -803,12 +973,8 @@ impl Plan {
                     index
                 }) as usize
             } else if let Some(index) = original {
-                // A single source constant already has the required value
-                // and identity. Keep it without interning or appending.
                 index
             } else if coefficients.last() == Some(&value) {
-                // Reuse an adjacent generated constant without a map or
-                // extra storage when full coefficient interning is off.
                 coefficients.len() - 1
             } else {
                 let index = coefficients.len();
@@ -816,67 +982,302 @@ impl Plan {
                 index
             }
         };
-        let mut solved = vec![false; n_wires];
-        solved[..n_inputs].fill(true);
-        let mut seen = vec![false; n_constraints];
+
         let mut terms = Vec::new();
-        let mut sums = Vec::new();
-        let mut prefixes: FxMap<(u32, u32, u32), u32> = FxMap::default();
-        let mut inverses = Inverses::default();
-        let mut ops = Vec::with_capacity(n_constraints + n_hints);
-        for _ in 0..n_constraints + n_hints {
-            let constraint = read()?;
-            if constraint == HINT_RECORD {
-                let kind = match read()? {
-                    0 => HintKind::InvZero,
-                    1 => HintKind::Bits,
-                    _ => return Err("unsupported hint"),
-                };
-                if read()? != 1 {
-                    return Err("hint takes one input");
-                }
+        let mut hint_inputs = Vec::new();
+
+        // Read deduplicated lookup tables (v3).
+        let mut tables = Vec::with_capacity(n_tables);
+        for _ in 0..n_tables {
+            let nb_rows = read()?;
+            let nb_cols = read()?;
+            let total = nb_rows
+                .checked_mul(nb_cols)
+                .ok_or("lookup table overflow")?;
+            if nb_rows == 0 || nb_cols == 0 || total > program_len / 4 {
+                return Err("invalid lookup table dimensions");
+            }
+            let mut all_const = true;
+            let mut const_vals = Vec::with_capacity(total);
+            let mut exprs = Vec::with_capacity(total);
+            let mut wire_set = HashSet::new();
+            let mut dyn_wires = Vec::new();
+            for _ in 0..total {
+                let n_terms = read()?;
                 let start = terms.len();
                 let mut constant = Fr::ZERO;
                 let mut constant_terms = 0usize;
                 let mut original_constant = 0usize;
-                for _ in 0..read()? {
+                for _ in 0..n_terms {
                     let coefficient = read()?;
                     let wire = read()?;
-                    if coefficient >= n_coefficients || wire >= n_wires || !solved[wire] {
-                        return Err("invalid hint input");
+                    if coefficient >= n_coefficients || wire >= n_wires {
+                        return Err("invalid lookup table term");
                     }
                     if wire == 0 {
                         constant += coefficients[coefficient];
                         constant_terms += 1;
                         original_constant = coefficient;
                     } else if coefficient != 0 {
+                        all_const = false;
                         terms.push(Term::new(coefficient, wire));
+                        if wire_set.insert(wire as u32) {
+                            dyn_wires.push(wire as u32);
+                        }
                     }
                 }
-                if constant != Fr::ZERO {
-                    let index = constant_index(
-                        constant, (constant_terms == 1).then_some(original_constant),
-                        &mut coefficients, &mut constant_ids,
-                    );
-                    terms.push(Term::new(index, 0));
+                if all_const {
+                    const_vals.push(constant);
+                } else {
+                    if constant != Fr::ZERO {
+                        let index = constant_index(
+                            constant,
+                            (constant_terms == 1).then_some(original_constant),
+                            &mut coefficients,
+                            &mut constant_ids,
+                        );
+                        terms.push(Term::new(index, 0));
+                    }
+                    exprs.push(range32(start..terms.len()));
+                }
+            }
+            if all_const {
+                tables.push(LookupTable::Const {
+                    nb_rows: nb_rows as u32,
+                    nb_cols: nb_cols as u32,
+                    values: const_vals,
+                });
+            } else {
+                if exprs.len() < total {
+                    let prefix_count = total - exprs.len();
+                    let mut full_exprs = Vec::with_capacity(total);
+                    for val in const_vals.into_iter().take(prefix_count) {
+                        let start = terms.len();
+                        if val != Fr::ZERO {
+                            let index =
+                                constant_index(val, None, &mut coefficients, &mut constant_ids);
+                            terms.push(Term::new(index, 0));
+                        }
+                        full_exprs.push(range32(start..terms.len()));
+                    }
+                    full_exprs.extend(exprs);
+                    exprs = full_exprs;
+                }
+                tables.push(LookupTable::Dynamic {
+                    nb_rows: nb_rows as u32,
+                    nb_cols: nb_cols as u32,
+                    exprs,
+                    wires: dyn_wires,
+                });
+            }
+        }
+
+        let mut solved = vec![false; n_wires];
+        solved[..n_inputs].fill(true);
+        let mut seen = vec![false; n_constraints];
+        let mut seen_commit = vec![false; n_commitments];
+        let mut sums = Vec::new();
+        let mut prefixes: FxMap<(u32, u32, u32), u32> = FxMap::default();
+        let mut inverses = Inverses::default();
+        let total_ops = n_constraints
+            .checked_add(n_hints)
+            .and_then(|v| v.checked_add(n_batch_inverses))
+            .ok_or("op count overflow")?;
+        let mut ops = Vec::with_capacity(total_ops);
+        for _ in 0..total_ops {
+            let record = read()?;
+            if record == HINT_RECORD {
+                let kind_word = read()?;
+                if version == 3 && kind_word == KIND_BSB22_COMMITMENT {
+                    let idx = read()?;
+                    let out_start = read()?;
+                    let out_end = read()?;
+                    if idx >= n_commitments || seen_commit[idx] {
+                        return Err("duplicate or invalid commitment hint");
+                    }
+                    let c = &commitments[idx];
+                    if out_start != c.commitment_wire as usize
+                        || out_end != out_start + 1
+                        || solved[out_start]
+                    {
+                        return Err("invalid commitment output wire");
+                    }
+                    for &w in c.public_committed.iter().chain(&c.private_committed) {
+                        if !solved[w as usize] {
+                            return Err("commitment reads unsolved wire");
+                        }
+                    }
+                    seen_commit[idx] = true;
+                    solved[out_start] = true;
+                    ops.push(Op::Bsb22Commit(Bsb22Commit {
+                        index: idx as u32,
+                        output_wire: out_start as u32,
+                    }));
+                    continue;
+                }
+                if version == 3 && kind_word == KIND_ROW_LOOKUP {
+                    let table_id = read()?;
+                    let table = tables.get(table_id).ok_or("invalid lookup table id")?;
+                    if let LookupTable::Dynamic { wires, .. } = table {
+                        for &w in wires {
+                            if !solved[w as usize] {
+                                return Err("lookup table reads unsolved wire");
+                            }
+                        }
+                    }
+                    let start = terms.len();
+                    let mut constant = Fr::ZERO;
+                    let mut constant_terms = 0usize;
+                    let mut original_constant = 0usize;
+                    for _ in 0..read()? {
+                        let coefficient = read()?;
+                        let wire = read()?;
+                        if coefficient >= n_coefficients || wire >= n_wires || !solved[wire] {
+                            return Err("invalid lookup index term");
+                        }
+                        if wire == 0 {
+                            constant += coefficients[coefficient];
+                            constant_terms += 1;
+                            original_constant = coefficient;
+                        } else if coefficient != 0 {
+                            terms.push(Term::new(coefficient, wire));
+                        }
+                    }
+                    if constant != Fr::ZERO {
+                        let index = constant_index(
+                            constant,
+                            (constant_terms == 1).then_some(original_constant),
+                            &mut coefficients,
+                            &mut constant_ids,
+                        );
+                        terms.push(Term::new(index, 0));
+                    }
+                    let outputs = read()?..read()?;
+                    if outputs.len() != table.nb_cols()
+                        || outputs.end > n_wires
+                        || solved[outputs.clone()].contains(&true)
+                    {
+                        return Err("invalid lookup outputs");
+                    }
+                    solved[outputs.clone()].fill(true);
+                    ops.push(Op::RowLookup(RowLookup {
+                        table: table_id as u32,
+                        index: range32(start..terms.len()),
+                        outputs: range32(outputs),
+                    }));
+                    continue;
+                }
+
+                let kind = HintKind::from_u32(kind_word as u32).ok_or("unsupported hint")?;
+                if version == 2 && !matches!(kind, HintKind::InvZero | HintKind::Bits) {
+                    return Err("unsupported hint");
+                }
+                let n_in = read()?;
+                if version == 2 && n_in != 1 {
+                    return Err("hint takes one input");
+                }
+                if n_in > program_len / 4 {
+                    return Err("invalid hint input count");
+                }
+                let inputs_start = hint_inputs.len();
+                for _ in 0..n_in {
+                    let start = terms.len();
+                    let mut constant = Fr::ZERO;
+                    let mut constant_terms = 0usize;
+                    let mut original_constant = 0usize;
+                    for _ in 0..read()? {
+                        let coefficient = read()?;
+                        let wire = read()?;
+                        if coefficient >= n_coefficients || wire >= n_wires || !solved[wire] {
+                            return Err("invalid hint input");
+                        }
+                        if wire == 0 {
+                            constant += coefficients[coefficient];
+                            constant_terms += 1;
+                            original_constant = coefficient;
+                        } else if coefficient != 0 {
+                            terms.push(Term::new(coefficient, wire));
+                        }
+                    }
+                    if constant != Fr::ZERO {
+                        let index = constant_index(
+                            constant,
+                            (constant_terms == 1).then_some(original_constant),
+                            &mut coefficients,
+                            &mut constant_ids,
+                        );
+                        terms.push(Term::new(index, 0));
+                    }
+                    hint_inputs.push(range32(start..terms.len()));
                 }
                 let outputs = read()?..read()?;
                 if outputs.is_empty()
                     || outputs.end > n_wires
                     || solved[outputs.clone()].contains(&true)
-                    || matches!(kind, HintKind::InvZero) && outputs.len() != 1
-                    || outputs.len() > 256
+                    || (matches!(kind, HintKind::InvZero) && outputs.len() != 1)
+                    || (matches!(kind, HintKind::Bits) && outputs.len() > 256)
                 {
                     return Err("invalid hint outputs");
                 }
                 solved[outputs.clone()].fill(true);
                 ops.push(Op::Hint(Hint {
                     kind,
-                    input: range32(start..terms.len()),
+                    inputs: range32(inputs_start..hint_inputs.len()),
                     outputs: range32(outputs),
                 }));
                 continue;
             }
+            if version == 3 && record == BATCH_INVERSE_RECORD {
+                let n = read()?;
+                if n == 0 || n > program_len / 4 {
+                    return Err("invalid batch inverse count");
+                }
+                let inputs_start = hint_inputs.len();
+                for _ in 0..n {
+                    let start = terms.len();
+                    let mut constant = Fr::ZERO;
+                    let mut constant_terms = 0usize;
+                    let mut original_constant = 0usize;
+                    for _ in 0..read()? {
+                        let coefficient = read()?;
+                        let wire = read()?;
+                        if coefficient >= n_coefficients || wire >= n_wires || !solved[wire] {
+                            return Err("invalid batch inverse input");
+                        }
+                        if wire == 0 {
+                            constant += coefficients[coefficient];
+                            constant_terms += 1;
+                            original_constant = coefficient;
+                        } else if coefficient != 0 {
+                            terms.push(Term::new(coefficient, wire));
+                        }
+                    }
+                    if constant != Fr::ZERO {
+                        let index = constant_index(
+                            constant,
+                            (constant_terms == 1).then_some(original_constant),
+                            &mut coefficients,
+                            &mut constant_ids,
+                        );
+                        terms.push(Term::new(index, 0));
+                    }
+                    hint_inputs.push(range32(start..terms.len()));
+                }
+                let outputs = read()?..read()?;
+                if outputs.len() != n
+                    || outputs.end > n_wires
+                    || solved[outputs.clone()].contains(&true)
+                {
+                    return Err("invalid batch inverse outputs");
+                }
+                solved[outputs.clone()].fill(true);
+                ops.push(Op::BatchInverse(BatchInverse {
+                    inputs: range32(inputs_start..hint_inputs.len()),
+                    outputs: range32(outputs),
+                }));
+                continue;
+            }
+            let constraint = record;
             if constraint >= n_constraints || seen[constraint] {
                 return Err("duplicate or out-of-range constraint");
             }
@@ -978,7 +1379,11 @@ impl Plan {
                 assignment,
             }));
         }
-        if words.next().is_some() || solved.contains(&false) || seen.contains(&false) {
+        if words.next().is_some()
+            || solved.contains(&false)
+            || seen.contains(&false)
+            || seen_commit.contains(&false)
+        {
             return Err("incomplete solver program");
         }
         drop(prefixes);
@@ -989,9 +1394,13 @@ impl Plan {
             n_public,
             a_indices,
             b_indices,
+            k_indices,
+            commitments,
+            tables,
             coefficients,
             inverses,
             terms,
+            hint_inputs,
             sums: crate::Store::Owned(sums),
             n_slots,
             n_constraints,
@@ -1006,12 +1415,9 @@ impl Plan {
         Ok(plan)
     }
 
-    // The plan as an image, for a host to keep and load without building it
-    // again from the program: a header of [magic, version, wires, inputs,
-    // public, constraints, A indices, B indices, coefficients, terms, sums,
-    // slots, ops], then each list in order. Every value is a little-endian
-    // u32 but the coefficients and inverses, four little-endian Montgomery
-    // words.
+    // The plan as an image: v2 for legacy non-commitment plans (preserving
+    // the exact byte offsets of existing images), v3 for plans with
+    // commitments, lookup tables, BatchInverse or extended hints.
     pub(crate) fn image(&self) -> Vec<u8> {
         let mut out = Vec::with_capacity(
             usize::try_from(self.image_len()).expect("solver image fits address space"),
@@ -1022,24 +1428,54 @@ impl Plan {
     }
 
     pub(crate) fn image_len(&self) -> u64 {
-        52 + 4 * (self.a_indices.len() as u64 + self.b_indices.len() as u64)
+        let ops_bytes: u64 = self
+            .ops
+            .iter()
+            .map(|op| match op {
+                Op::Constraint(step) => {
+                    if step.assignment.is_some() {
+                        104u64
+                    } else {
+                        60
+                    }
+                }
+                Op::Hint(_) | Op::RowLookup(_) => 24,
+                Op::BatchInverse(_) => 20,
+                Op::Bsb22Commit(_) => 12,
+            })
+            .sum();
+        if self.is_v2_image() {
+            return 52
+                + 4 * (self.a_indices.len() as u64 + self.b_indices.len() as u64)
+                + 32 * self.coefficients.len() as u64
+                + 8 * self.terms.len() as u64
+                + 12 * self.sums.len() as u64
+                + ops_bytes;
+        }
+        let k_len = self.k_indices.as_ref().map_or(0, Vec::len) as u64;
+        let commitments_bytes: u64 = self
+            .commitments
+            .iter()
+            .map(|c| 12 + 4 * (c.public_committed.len() as u64 + c.private_committed.len() as u64))
+            .sum();
+        let tables_bytes: u64 = self
+            .tables
+            .iter()
+            .map(|t| match t {
+                LookupTable::Const { values, .. } => 12 + 32 * values.len() as u64,
+                LookupTable::Dynamic { exprs, wires, .. } => {
+                    12 + 8 * exprs.len() as u64 + 4 + 4 * wires.len() as u64
+                }
+            })
+            .sum();
+        72 + 4 * (self.a_indices.len() as u64 + self.b_indices.len() as u64 + k_len)
+            + commitments_bytes
+            + tables_bytes
             + 32 * self.coefficients.len() as u64
             + 8 * self.terms.len() as u64
+            + 8 * self.hint_inputs.len() as u64
             + 12 * self.sums.len() as u64
-            + self
-                .ops
-                .iter()
-                .map(|op| match op {
-                    Op::Hint(_) => 24u64,
-                    Op::Constraint(step) => {
-                        if step.assignment.is_some() {
-                            104
-                        } else {
-                            60
-                        }
-                    }
-                })
-                .sum::<u64>()
+            + ops_bytes
     }
 
     pub(crate) fn write_image(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
@@ -1055,25 +1491,106 @@ impl Plan {
             }
             Ok(())
         }
-        for v in [
-            IMAGE_MAGIC,
-            IMAGE_VERSION,
-            self.n_wires,
-            self.n_inputs,
-            self.n_public,
-            self.n_constraints,
-            self.a_indices.len(),
-            self.b_indices.len(),
-            self.coefficients.len(),
-            self.terms.len(),
-            self.sums.len(),
-            self.n_slots,
-            self.ops.len(),
-        ] {
-            word(out, v)?;
-        }
-        for v in self.a_indices.iter().chain(&self.b_indices) {
-            word(out, *v as usize)?;
+        let v2 = self.is_v2_image();
+        if v2 {
+            for v in [
+                IMAGE_MAGIC,
+                IMAGE_VERSION,
+                self.n_wires,
+                self.n_inputs,
+                self.n_public,
+                self.n_constraints,
+                self.a_indices.len(),
+                self.b_indices.len(),
+                self.coefficients.len(),
+                self.terms.len(),
+                self.sums.len(),
+                self.n_slots,
+                self.ops.len(),
+            ] {
+                word(out, v)?;
+            }
+            for v in self.a_indices.iter().chain(&self.b_indices) {
+                word(out, *v as usize)?;
+            }
+        } else {
+            let has_k = usize::from(self.k_indices.is_some());
+            let k_len = self.k_indices.as_ref().map_or(0, Vec::len);
+            for v in [
+                IMAGE_MAGIC,
+                IMAGE_VERSION_V3,
+                self.n_wires,
+                self.n_inputs,
+                self.n_public,
+                self.n_constraints,
+                self.a_indices.len(),
+                self.b_indices.len(),
+                has_k,
+                k_len,
+                self.commitments.len(),
+                self.tables.len(),
+                self.coefficients.len(),
+                self.terms.len(),
+                self.hint_inputs.len(),
+                self.sums.len(),
+                self.n_slots,
+                self.ops.len(),
+            ] {
+                word(out, v)?;
+            }
+            for v in self.a_indices.iter().chain(&self.b_indices) {
+                word(out, *v as usize)?;
+            }
+            if let Some(k) = &self.k_indices {
+                for &v in k {
+                    word(out, v as usize)?;
+                }
+            }
+            for c in &self.commitments {
+                word(out, c.commitment_wire as usize)?;
+                word(out, c.public_committed.len())?;
+                for &w in &c.public_committed {
+                    word(out, w as usize)?;
+                }
+                word(out, c.private_committed.len())?;
+                for &w in &c.private_committed {
+                    word(out, w as usize)?;
+                }
+            }
+            for table in &self.tables {
+                match table {
+                    LookupTable::Const {
+                        nb_rows,
+                        nb_cols,
+                        values,
+                    } => {
+                        word(out, 0)?;
+                        word(out, *nb_rows as usize)?;
+                        word(out, *nb_cols as usize)?;
+                        for v in values {
+                            field(out, v)?;
+                        }
+                    }
+                    LookupTable::Dynamic {
+                        nb_rows,
+                        nb_cols,
+                        exprs,
+                        wires,
+                    } => {
+                        word(out, 1)?;
+                        word(out, *nb_rows as usize)?;
+                        word(out, *nb_cols as usize)?;
+                        for &(start, end) in exprs {
+                            word(out, start as usize)?;
+                            word(out, end as usize)?;
+                        }
+                        word(out, wires.len())?;
+                        for &w in wires {
+                            word(out, w as usize)?;
+                        }
+                    }
+                }
+            }
         }
         for v in &self.coefficients {
             field(out, v)?;
@@ -1081,6 +1598,12 @@ impl Plan {
         for term in &self.terms {
             word(out, term.coefficient())?;
             word(out, term.wire())?;
+        }
+        if !v2 {
+            for &(start, end) in &self.hint_inputs {
+                word(out, start as usize)?;
+                word(out, end as usize)?;
+            }
         }
         for sum in self.sums.iter() {
             word(out, sum.previous as usize)?;
@@ -1090,14 +1613,48 @@ impl Plan {
         for op in &self.ops {
             match op {
                 Op::Hint(hint) => {
+                    let (a, b) = if v2 {
+                        let range = range_of(self.hint_inputs[hint.inputs().start]);
+                        (range.start, range.end)
+                    } else {
+                        (hint.inputs().start, hint.inputs().end)
+                    };
                     for v in [
                         1,
                         hint.kind as usize,
-                        hint.input().start,
-                        hint.input().end,
+                        a,
+                        b,
                         hint.outputs().start,
                         hint.outputs().end,
                     ] {
+                        word(out, v)?;
+                    }
+                }
+                Op::RowLookup(rl) => {
+                    for v in [
+                        2,
+                        rl.table as usize,
+                        rl.index().start,
+                        rl.index().end,
+                        rl.outputs().start,
+                        rl.outputs().end,
+                    ] {
+                        word(out, v)?;
+                    }
+                }
+                Op::BatchInverse(bi) => {
+                    for v in [
+                        3,
+                        bi.inputs().start,
+                        bi.inputs().end,
+                        bi.outputs().start,
+                        bi.outputs().end,
+                    ] {
+                        word(out, v)?;
+                    }
+                }
+                Op::Bsb22Commit(c) => {
+                    for v in [4, c.index as usize, c.output_wire as usize] {
                         word(out, v)?;
                     }
                 }
@@ -1121,7 +1678,12 @@ impl Plan {
                     match &step.assignment {
                         None => word(out, 0)?,
                         Some(assignment) => {
-                            for v in [1, assignment.side(), assignment.wire(), assignment.coefficient()] {
+                            for v in [
+                                1,
+                                assignment.side(),
+                                assignment.wire(),
+                                assignment.coefficient(),
+                            ] {
                                 word(out, v)?;
                             }
                             field(out, &self.inverses.get(assignment.inverse))?;
@@ -1134,9 +1696,8 @@ impl Plan {
     }
 
     // A plan from `image`, with every index bounded by its list, so that a
-    // damaged image is an error rather than a fault while solving. What the
-    // bounds cannot see, a plan that solves the wrong witness, the host's
-    // verification of every proof does.
+    // damaged image is an error rather than a fault while solving. Supports
+    // both v2 and v3 solver images and maps `sums` zero-copy when aligned.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn from_image(image: &[u8]) -> Result<Self, &'static str> {
         Self::from_image_with_owner(image, None)
@@ -1147,40 +1708,230 @@ impl Plan {
         owner: Option<&super::Image>,
     ) -> Result<Self, &'static str> {
         let mut r = Reader { image, at: 0 };
-        if r.word()? != IMAGE_MAGIC || r.word()? != IMAGE_VERSION {
+        if r.word()? != IMAGE_MAGIC {
             return Err("unsupported solver image");
         }
-        let [n_wires, n_inputs, n_public, n_constraints, n_a, n_b, n_coefficients, n_terms, n_sums, n_slots, n_ops] =
-            r.words::<11>()?;
-        // Every list must fit in what is left of the image before anything
-        // is allocated for it; in u64, which a count cannot overflow.
-        let needed = 4 * (n_a as u64 + n_b as u64)
+        let version = r.word()?;
+        if version != IMAGE_VERSION && version != IMAGE_VERSION_V3 {
+            return Err("unsupported solver image");
+        }
+        let (
+            n_wires,
+            n_inputs,
+            n_public,
+            n_constraints,
+            n_a,
+            n_b,
+            has_k,
+            n_k,
+            n_commitments,
+            n_tables,
+            n_coefficients,
+            n_terms,
+            n_hint_inputs,
+            n_sums,
+            n_slots,
+            n_ops,
+        ) = if version == IMAGE_VERSION {
+            let [
+                n_wires,
+                n_inputs,
+                n_public,
+                n_constraints,
+                n_a,
+                n_b,
+                n_coefficients,
+                n_terms,
+                n_sums,
+                n_slots,
+                n_ops,
+            ] = r.words::<11>()?;
+            (
+                n_wires,
+                n_inputs,
+                n_public,
+                n_constraints,
+                n_a,
+                n_b,
+                0,
+                0,
+                0,
+                0,
+                n_coefficients,
+                n_terms,
+                0,
+                n_sums,
+                n_slots,
+                n_ops,
+            )
+        } else {
+            let [
+                n_wires,
+                n_inputs,
+                n_public,
+                n_constraints,
+                n_a,
+                n_b,
+                has_k,
+                n_k,
+                n_commitments,
+                n_tables,
+                n_coefficients,
+                n_terms,
+                n_hint_inputs,
+                n_sums,
+                n_slots,
+                n_ops,
+            ] = r.words::<16>()?;
+            (
+                n_wires,
+                n_inputs,
+                n_public,
+                n_constraints,
+                n_a,
+                n_b,
+                has_k,
+                n_k,
+                n_commitments,
+                n_tables,
+                n_coefficients,
+                n_terms,
+                n_hint_inputs,
+                n_sums,
+                n_slots,
+                n_ops,
+            )
+        };
+        let needed = 4 * (n_a as u64 + n_b as u64 + n_k as u64)
             + 32 * n_coefficients as u64
             + 8 * n_terms as u64
+            + 8 * n_hint_inputs as u64
             + 12 * n_sums as u64
-            + 16 * n_ops as u64;
+            + 12 * n_ops as u64;
         if n_public == 0
             || n_public > n_inputs
             || n_inputs > n_wires
+            || has_k > 1
+            || (has_k == 0 && n_k != 0)
             || n_slots > n_sums
             || n_wires + n_slots >= CHAIN as usize
             || needed > (image.len() - r.at) as u64
         {
             return Err(DAMAGED_IMAGE);
         }
-        let indices = |r: &mut Reader, n: usize| -> Result<Vec<u32>, &'static str> {
+        let indices = |r: &mut Reader, n: usize, min: usize| -> Result<Vec<u32>, &'static str> {
             let mut out = Vec::with_capacity(n);
             for _ in 0..n {
                 let index = r.word()?;
-                if index >= n_wires || out.last().is_some_and(|previous| *previous as usize >= index) {
+                if index < min
+                    || index >= n_wires
+                    || out
+                        .last()
+                        .is_some_and(|previous| *previous as usize >= index)
+                {
                     return Err(DAMAGED_IMAGE);
                 }
                 out.push(index as u32);
             }
             Ok(out)
         };
-        let a_indices = indices(&mut r, n_a)?;
-        let b_indices = indices(&mut r, n_b)?;
+        let a_indices = indices(&mut r, n_a, 0)?;
+        let b_indices = indices(&mut r, n_b, 0)?;
+        let k_indices = if has_k == 1 {
+            Some(indices(&mut r, n_k, n_public)?)
+        } else {
+            None
+        };
+
+        let mut commitments = Vec::with_capacity(n_commitments);
+        for _ in 0..n_commitments {
+            let commitment_wire = r.word()?;
+            if commitment_wire < n_public || commitment_wire >= n_wires {
+                return Err(DAMAGED_IMAGE);
+            }
+            let n_pub = r.word()?;
+            if (n_pub as u64) * 4 > (image.len() - r.at) as u64 {
+                return Err(DAMAGED_IMAGE);
+            }
+            let mut public_committed = Vec::with_capacity(n_pub);
+            for _ in 0..n_pub {
+                let w = r.word()?;
+                if w == 0 || w >= n_wires {
+                    return Err(DAMAGED_IMAGE);
+                }
+                public_committed.push(w as u32);
+            }
+            let n_priv = r.word()?;
+            if (n_priv as u64) * 4 > (image.len() - r.at) as u64 {
+                return Err(DAMAGED_IMAGE);
+            }
+            let private_committed = indices(&mut r, n_priv, n_public)?;
+            commitments.push(CommitmentPlan {
+                commitment_wire: commitment_wire as u32,
+                public_committed,
+                private_committed,
+            });
+        }
+
+        let range = |start: usize, end: usize, len: usize| {
+            if start <= end && end <= len {
+                Ok(start..end)
+            } else {
+                Err(DAMAGED_IMAGE)
+            }
+        };
+
+        let mut tables = Vec::with_capacity(n_tables);
+        for _ in 0..n_tables {
+            let [kind, nb_rows, nb_cols] = r.words::<3>()?;
+            let total = nb_rows.checked_mul(nb_cols).ok_or(DAMAGED_IMAGE)?;
+            if nb_rows == 0 || nb_cols == 0 {
+                return Err(DAMAGED_IMAGE);
+            }
+            match kind {
+                0 => {
+                    let values = super::frs(r.bytes(total.checked_mul(32).ok_or(DAMAGED_IMAGE)?)?);
+                    if values.iter().any(|v| !v.is_reduced()) {
+                        return Err(DAMAGED_IMAGE);
+                    }
+                    tables.push(LookupTable::Const {
+                        nb_rows: nb_rows as u32,
+                        nb_cols: nb_cols as u32,
+                        values,
+                    });
+                }
+                1 => {
+                    if (total as u64) * 8 > (image.len() - r.at) as u64 {
+                        return Err(DAMAGED_IMAGE);
+                    }
+                    let mut exprs = Vec::with_capacity(total);
+                    for _ in 0..total {
+                        let [s, e] = r.words::<2>()?;
+                        exprs.push(range32(range(s, e, n_terms)?));
+                    }
+                    let n_dw = r.word()?;
+                    if (n_dw as u64) * 4 > (image.len() - r.at) as u64 {
+                        return Err(DAMAGED_IMAGE);
+                    }
+                    let mut wires = Vec::with_capacity(n_dw);
+                    for _ in 0..n_dw {
+                        let w = r.word()?;
+                        if w >= n_wires {
+                            return Err(DAMAGED_IMAGE);
+                        }
+                        wires.push(w as u32);
+                    }
+                    tables.push(LookupTable::Dynamic {
+                        nb_rows: nb_rows as u32,
+                        nb_cols: nb_cols as u32,
+                        exprs,
+                        wires,
+                    });
+                }
+                _ => return Err(DAMAGED_IMAGE),
+            }
+        }
+
         let coefficients = super::frs(r.bytes(32 * n_coefficients)?);
         if coefficients.len() < 5
             || coefficients[..5] != [Fr::ZERO, Fr::ONE, Fr::from(2u64), -Fr::ONE, -Fr::from(2u64)]
@@ -1195,21 +1946,15 @@ impl Plan {
             }
             Ok(Term::new(coefficient, wire))
         };
-        let range = |start: usize, end: usize, len: usize| {
-            if start <= end && end <= len {
-                Ok(start..end)
-            } else {
-                Err(DAMAGED_IMAGE)
-            }
-        };
         let mut terms = Vec::with_capacity(n_terms);
         for _ in 0..n_terms {
             terms.push(term(&mut r)?);
         }
-        // A stored sum adds its term to a slot an earlier one filled.
-        // Prefixes already have the on-disk u32 layout. Retain the immutable
-        // owner when the exact input slice is contained in it and aligned.
-        // Every record is still validated below before the plan is returned.
+        let mut hint_inputs = Vec::with_capacity(n_hint_inputs);
+        for _ in 0..n_hint_inputs {
+            let [s, e] = r.words::<2>()?;
+            hint_inputs.push(range32(range(s, e, n_terms)?));
+        }
         let mapped_sums = owner.and_then(|owner| {
             let bytes = (**owner).as_ref();
             let offset = (image.as_ptr() as usize).checked_sub(bytes.as_ptr() as usize)?;
@@ -1230,92 +1975,151 @@ impl Plan {
                 _ => return Err(DAMAGED_IMAGE),
             }
             stored += (previous & STORED != 0) as usize;
-            let sum = Sum { previous, term: term(&mut r)? };
-            if mapped_sums.is_none() { sums.push(sum); }
+            let sum = Sum {
+                previous,
+                term: term(&mut r)?,
+            };
+            if mapped_sums.is_none() {
+                sums.push(sum);
+            }
         }
         if stored != n_slots {
             return Err(DAMAGED_IMAGE);
         }
         let sums = mapped_sums.unwrap_or(super::Store::Owned(sums));
         let mut inverses = Inverses::default();
+        let mut seen_commit = vec![false; n_commitments];
         let mut ops = Vec::with_capacity(n_ops);
         for _ in 0..n_ops {
-            if r.word()? == 1 {
-                let [kind, input_start, input_end, outputs_start, outputs_end] = r.words::<5>()?;
-                let kind = match kind {
-                    0 => HintKind::InvZero,
-                    1 => HintKind::Bits,
-                    _ => return Err(DAMAGED_IMAGE),
-                };
-                let input = range(input_start, input_end, n_terms)?;
-                let outputs = range(outputs_start, outputs_end, n_wires)?;
-                if outputs.is_empty()
-                    || outputs.len() > 256
-                    || matches!(kind, HintKind::InvZero) && outputs.len() != 1
-                {
-                    return Err(DAMAGED_IMAGE);
-                }
-                ops.push(Op::Hint(Hint {
-                    kind,
-                    input: range32(input),
-                    outputs: range32(outputs),
-                }));
-                continue;
-            }
-            let [constraint, sums_start, sums_end, first_slot] = r.words::<4>()?;
-            if constraint >= n_constraints {
-                return Err(DAMAGED_IMAGE);
-            }
-            let step_sums = range(sums_start, sums_end, n_sums)?;
-            let step_stored = sums[step_sums.clone()].iter().filter(|s| s.stored()).count();
-            if first_slot + step_stored > n_slots {
-                return Err(DAMAGED_IMAGE);
-            }
-            let mut expressions = [Expression::Zero, Expression::Zero, Expression::Zero];
-            for expression in &mut expressions {
-                let [tag, a, b] = r.words::<3>()?;
-                *expression = match tag {
-                    0 => Expression::Zero,
-                    1 if a < n_wires + n_slots => Expression::Wire(a as u32),
-                    2 if a < n_coefficients => Expression::Constant(a as u32),
-                    3 if a < n_terms => Expression::Term(a as u32),
-                    4 => {
-                        let (start, end) = range32(range(a, b, n_terms)?);
-                        Expression::Sum(start, end)
+            match r.word()? {
+                0 => {
+                    let [constraint, sums_start, sums_end, first_slot] = r.words::<4>()?;
+                    if constraint >= n_constraints {
+                        return Err(DAMAGED_IMAGE);
                     }
-                    _ => return Err(DAMAGED_IMAGE),
-                };
-            }
-            let assignment = match r.word()? {
-                0 => None,
+                    let step_sums = range(sums_start, sums_end, n_sums)?;
+                    let step_stored = sums[step_sums.clone()]
+                        .iter()
+                        .filter(|s| s.stored())
+                        .count();
+                    if first_slot + step_stored > n_slots {
+                        return Err(DAMAGED_IMAGE);
+                    }
+                    let mut expressions = [Expression::Zero, Expression::Zero, Expression::Zero];
+                    for expression in &mut expressions {
+                        let [tag, a, b] = r.words::<3>()?;
+                        *expression = match tag {
+                            0 => Expression::Zero,
+                            1 if a < n_wires + n_slots => Expression::Wire(a as u32),
+                            2 if a < n_coefficients => Expression::Constant(a as u32),
+                            3 if a < n_terms => Expression::Term(a as u32),
+                            4 => {
+                                let (start, end) = range32(range(a, b, n_terms)?);
+                                Expression::Sum(start, end)
+                            }
+                            _ => return Err(DAMAGED_IMAGE),
+                        };
+                    }
+                    let assignment = match r.word()? {
+                        0 => None,
+                        1 => {
+                            let [side, wire, coefficient] = r.words::<3>()?;
+                            let inverse = super::frs(r.bytes(32)?)[0];
+                            if side > 2
+                                || wire >= n_wires
+                                || coefficient >= n_coefficients
+                                || !inverse.is_reduced()
+                            {
+                                return Err(DAMAGED_IMAGE);
+                            }
+                            Some(Assignment {
+                                side: side as u8,
+                                wire: wire as u32,
+                                inverse: inverses.insert(inverse)?,
+                                coefficient: coefficient as u32,
+                            })
+                        }
+                        _ => return Err(DAMAGED_IMAGE),
+                    };
+                    ops.push(Op::Constraint(Step {
+                        constraint: constraint as u32,
+                        sums: range32(step_sums),
+                        first_slot: first_slot as u32,
+                        expressions,
+                        assignment,
+                    }));
+                }
                 1 => {
-                    let [side, wire, coefficient] = r.words::<3>()?;
-                    let inverse = super::frs(r.bytes(32)?)[0];
-                    if side > 2
-                        || wire >= n_wires
-                        || coefficient >= n_coefficients
-                        || !inverse.is_reduced()
+                    let [kind, a, b, outputs_start, outputs_end] = r.words::<5>()?;
+                    let kind = HintKind::from_u32(kind as u32).ok_or(DAMAGED_IMAGE)?;
+                    let outputs = range(outputs_start, outputs_end, n_wires)?;
+                    let inputs = if version == IMAGE_VERSION {
+                        if !matches!(kind, HintKind::InvZero | HintKind::Bits) {
+                            return Err(DAMAGED_IMAGE);
+                        }
+                        let expr = range32(range(a, b, n_terms)?);
+                        let at = hint_inputs.len();
+                        hint_inputs.push(expr);
+                        range32(at..at + 1)
+                    } else {
+                        range32(range(a, b, n_hint_inputs)?)
+                    };
+                    if outputs.is_empty()
+                        || (matches!(kind, HintKind::InvZero) && outputs.len() != 1)
+                        || (matches!(kind, HintKind::Bits) && outputs.len() > 256)
                     {
                         return Err(DAMAGED_IMAGE);
                     }
-                    Some(Assignment {
-                        side: side as u8,
-                        wire: wire as u32,
-                        inverse: inverses.insert(inverse)?,
-                        coefficient: coefficient as u32,
-                    })
+                    ops.push(Op::Hint(Hint {
+                        kind,
+                        inputs,
+                        outputs: range32(outputs),
+                    }));
+                }
+                2 if version == IMAGE_VERSION_V3 => {
+                    let [table, idx_start, idx_end, out_start, out_end] = r.words::<5>()?;
+                    let t = tables.get(table).ok_or(DAMAGED_IMAGE)?;
+                    let index = range(idx_start, idx_end, n_terms)?;
+                    let outputs = range(out_start, out_end, n_wires)?;
+                    if outputs.len() != t.nb_cols() {
+                        return Err(DAMAGED_IMAGE);
+                    }
+                    ops.push(Op::RowLookup(RowLookup {
+                        table: table as u32,
+                        index: range32(index),
+                        outputs: range32(outputs),
+                    }));
+                }
+                3 if version == IMAGE_VERSION_V3 => {
+                    let [in_start, in_end, out_start, out_end] = r.words::<4>()?;
+                    let inputs = range(in_start, in_end, n_hint_inputs)?;
+                    let outputs = range(out_start, out_end, n_wires)?;
+                    if inputs.is_empty() || inputs.len() != outputs.len() {
+                        return Err(DAMAGED_IMAGE);
+                    }
+                    ops.push(Op::BatchInverse(BatchInverse {
+                        inputs: range32(inputs),
+                        outputs: range32(outputs),
+                    }));
+                }
+                4 if version == IMAGE_VERSION_V3 => {
+                    let [index, output_wire] = r.words::<2>()?;
+                    if index >= n_commitments
+                        || seen_commit[index]
+                        || output_wire != commitments[index].commitment_wire as usize
+                    {
+                        return Err(DAMAGED_IMAGE);
+                    }
+                    seen_commit[index] = true;
+                    ops.push(Op::Bsb22Commit(Bsb22Commit {
+                        index: index as u32,
+                        output_wire: output_wire as u32,
+                    }));
                 }
                 _ => return Err(DAMAGED_IMAGE),
-            };
-            ops.push(Op::Constraint(Step {
-                constraint: constraint as u32,
-                sums: range32(step_sums),
-                first_slot: first_slot as u32,
-                expressions,
-                assignment,
-            }));
+            }
         }
-        if r.at != image.len() {
+        if r.at != image.len() || seen_commit.contains(&false) {
             return Err(DAMAGED_IMAGE);
         }
         let mut plan = Self {
@@ -1324,9 +2128,13 @@ impl Plan {
             n_public,
             a_indices,
             b_indices,
+            k_indices,
+            commitments,
+            tables,
             coefficients,
             inverses,
             terms,
+            hint_inputs,
             sums,
             n_slots,
             n_constraints,
@@ -1341,24 +2149,47 @@ impl Plan {
         Ok(plan)
     }
 
-    pub(crate) fn matches(&self, a: usize, b: usize, k: usize, domain: usize) -> bool {
+    pub(crate) fn matches(
+        &self,
+        a: usize,
+        b: usize,
+        k: usize,
+        domain: usize,
+        commitment_lens: &[usize],
+    ) -> bool {
+        let expected_k = match &self.k_indices {
+            None => self.n_wires - self.n_public,
+            Some(indices) => indices.len(),
+        };
         self.a_indices.len() == a
             && self.b_indices.len() == b
-            && self.n_wires - self.n_public == k
+            && expected_k == k
             && self.n_constraints <= domain
+            && self.commitments.len() == commitment_lens.len()
+            && self
+                .commitments
+                .iter()
+                .zip(commitment_lens)
+                .all(|(c, &len)| c.private_committed.len() == len)
     }
 
     #[cfg(test)]
     pub(crate) fn solve(&self, witness: &[Fr]) -> Result<Solution, SolveError> {
-        self.solve_in(witness, self.n_constraints)
+        self.solve_in(witness, self.n_constraints, &[])
     }
 
     /// `solve`, with room in a, b and c for `domain` elements: the quotient
     /// pads them to the domain in place rather than reallocating them.
-    pub(crate) fn solve_in(&self, witness: &[Fr], domain: usize) -> Result<Solution, SolveError> {
-        self.solve_in_with_slots(witness, domain, &[], true)
+    pub(crate) fn solve_in(
+        &self,
+        witness: &[Fr],
+        domain: usize,
+        commitment_keys: &[CommitmentKey],
+    ) -> Result<Solution, SolveError> {
+        self.solve_with_pool(witness, domain, &[], true, None, commitment_keys)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn solve_in_with_slots(
         &self,
         witness: &[Fr],
@@ -1366,7 +2197,7 @@ impl Plan {
         slots: &[usize],
         materialize_c: bool,
     ) -> Result<Solution, SolveError> {
-        self.solve_with_pool(witness, domain, slots, materialize_c, None)
+        self.solve_with_pool(witness, domain, slots, materialize_c, None, &[])
     }
 
     pub(crate) fn solve_with_pool(
@@ -1376,8 +2207,9 @@ impl Plan {
         slots: &[usize],
         materialize_c: bool,
         pool: Option<&rayon::ThreadPool>,
+        commitment_keys: &[CommitmentKey],
     ) -> Result<Solution, SolveError> {
-        self.solve_with_storage(witness, domain, slots, materialize_c, pool, None)
+        self.solve_with_storage(witness, domain, slots, materialize_c, pool, None, commitment_keys)
     }
 
     #[cfg(gpu)]
@@ -1388,6 +2220,7 @@ impl Plan {
         slots: &[usize],
         materialize_c: bool,
         rows: [&mut [core::mem::MaybeUninit<Fr>]; 3],
+        commitment_keys: &[CommitmentKey],
     ) -> Result<Solution, SolveError> {
         let c_valid = rows[2].len() == domain || (!materialize_c && rows[2].is_empty());
         let ab_valid = rows[0].len() == rows[1].len()
@@ -1395,9 +2228,18 @@ impl Plan {
         if domain < self.n_constraints || !ab_valid || !c_valid {
             return Err("invalid Metal evaluation workspace".into());
         }
-        self.solve_with_storage(witness, domain, slots, materialize_c, None, Some(rows))
+        self.solve_with_storage(
+            witness,
+            domain,
+            slots,
+            materialize_c,
+            None,
+            Some(rows),
+            commitment_keys,
+        )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn solve_with_storage(
         &self,
         witness: &[Fr],
@@ -1406,9 +2248,13 @@ impl Plan {
         materialize_c: bool,
         pool: Option<&rayon::ThreadPool>,
         mut rows: Option<[&mut [core::mem::MaybeUninit<Fr>]; 3]>,
+        commitment_keys: &[CommitmentKey],
     ) -> Result<Solution, SolveError> {
         if witness.len() != self.n_inputs - 1 {
-            return Err(SolveError::Failed("invalid witness size".into()));
+            return Err(SolveError::Witness("invalid witness size".into()));
+        }
+        if commitment_keys.len() != self.commitments.len() {
+            return Err(SolveError::Failed("commitment key count mismatch".into()));
         }
         let started = crate::time::Instant::now();
         let uninitialized =
@@ -1430,9 +2276,6 @@ impl Plan {
             },
             || {
                 if let Some([a, b, c]) = rows.as_mut() {
-                    // The solver overwrites every constraint row on the
-                    // audited uninitialized path. Clear the domain padding
-                    // as well as any row not covered by that audit.
                     let from = if uninitialized { self.n_constraints } else { 0 };
                     let zero = core::mem::MaybeUninit::new(Fr::ZERO);
                     rayon::join(
@@ -1469,14 +2312,16 @@ impl Plan {
             Some([a, b, c]) => (a.as_mut_ptr().cast(), b.as_mut_ptr().cast(), c.as_mut_ptr().cast()),
             None => (a.as_mut_ptr(), b.as_mut_ptr(), c.as_mut_ptr()),
         };
+        let mut commitments = vec![G1Affine::IDENTITY; self.commitments.len()];
         let view = View {
             w: w.as_mut_ptr(),
             a: row_a,
             b: row_b,
             c: if materialize_c { row_c } else { core::ptr::null_mut() },
+            commitments: commitments.as_mut_ptr(),
         };
         // The instruction executor joins every worker before these buffers are used again.
-        let execute = || unsafe { self.execute_instructions(view) };
+        let execute = || unsafe { self.execute_instructions(view, commitment_keys) };
         match pool {
             Some(pool) => pool.install(execute)?,
             None => execute()?,
@@ -1497,6 +2342,34 @@ impl Plan {
                 }
             }
         }
+        let commitment_pok = if self.commitments.is_empty() {
+            G1Affine::IDENTITY
+        } else {
+            let poks: Vec<G1Affine> = self
+                .commitments
+                .iter()
+                .zip(commitment_keys)
+                .map(|(c_plan, ck)| {
+                    let priv_vals: Vec<Fr> = c_plan
+                        .private_committed
+                        .iter()
+                        .map(|&wire| w[wire as usize])
+                        .collect();
+                    crate::msm_g1(&ck.sigma, &priv_vals).to_affine()
+                })
+                .collect();
+            if poks.len() == 1 {
+                poks[0]
+            } else {
+                let mut serialized = Vec::with_capacity(32 * self.commitments.len());
+                for c_plan in &self.commitments {
+                    serialized
+                        .extend_from_slice(&w[c_plan.commitment_wire as usize].to_be_bytes());
+                }
+                let challenge = crate::bsb22::hash_to_fr(&serialized, crate::bsb22::FOLD_DST);
+                crate::bsb22::fold_g1(&poks, challenge)
+            }
+        };
         // Retain this proof's allocation until its MSMs finish instead of
         // copying the wires into another allocation.
         let started = crate::trace("solve-execute", started);
@@ -1504,42 +2377,59 @@ impl Plan {
         w.truncate(self.n_wires);
         w.extend(selected);
         crate::trace("solve-copy", started);
-        Ok(Solution { w, a, b, c })
+        Ok(Solution {
+            w,
+            a,
+            b,
+            c,
+            commitments,
+            commitment_pok,
+        })
     }
 
     /// The caller owns all four buffers until the instruction workers have joined.
-    unsafe fn execute_instructions(&self, view: View) -> Result<(), SolveError> {
+    unsafe fn execute_instructions(
+        &self,
+        view: View,
+        commitment_keys: &[CommitmentKey],
+    ) -> Result<(), SolveError> {
         let epochs = solve_epochs();
         if epochs == 0 || self.ops.len() < 4096 {
             for op in &self.ops {
                 // SAFETY: one thread, in program order.
-                unsafe { self.run(op, view)? };
+                unsafe { self.run(op, view, commitment_keys)? };
             }
         } else {
             let schedule = self.schedule.get_or_init(|| self.build_schedule(epochs));
             if schedule.epochs.is_empty() {
                 for op in &self.ops {
                     // SAFETY: original program order with initialized inputs.
-                    unsafe { self.run(op, view)? };
+                    unsafe { self.run(op, view, commitment_keys)? };
                 }
             } else if schedule.refined.is_empty() {
                 #[cfg(all(target_os = "ios", zopro_sparse_poseidon))]
                 // SAFETY: the schedule orders all writes and the audit records tagged leaves.
                 unsafe {
                     if schedule.poseidon_leaves {
-                        self.execute_leaf_epochs::<true>(schedule, view)?;
+                        self.execute_leaf_epochs::<true>(schedule, view, commitment_keys)?;
                     } else {
-                        self.execute_leaf_epochs::<false>(schedule, view)?;
+                        self.execute_leaf_epochs::<false>(schedule, view, commitment_keys)?;
                     }
                 }
                 #[cfg(not(all(target_os = "ios", zopro_sparse_poseidon)))]
                 // SAFETY: the normal platform schedule orders all initialized reads.
-                unsafe { self.execute_leaf_epochs::<{ cfg!(zopro_sparse_poseidon) }>(schedule, view)? };
+                unsafe {
+                    self.execute_leaf_epochs::<{ cfg!(zopro_sparse_poseidon) }>(
+                        schedule,
+                        view,
+                        commitment_keys,
+                    )?;
+                }
             } else {
                 // SAFETY: both levels preserve the schedule's dependency
                 // ordering and disjoint writes; all jobs join before return.
                 unsafe {
-                    self.execute_schedule(schedule, view)?;
+                    self.execute_schedule(schedule, view, commitment_keys)?;
                 }
             }
         }
@@ -1552,6 +2442,7 @@ impl Plan {
         &self,
         schedule: &Schedule,
         view: View,
+        commitment_keys: &[CommitmentKey],
     ) -> Result<(), SolveError> {
         let claims = solver_task_claims();
         for epoch in &schedule.epochs {
@@ -1559,11 +2450,11 @@ impl Plan {
                 #[cfg(zopro_sparse_poseidon)]
                 if POSEIDON && self.poseidon_task(task) {
                     // SAFETY: only prepared, encoding-eligible leaves carry tags.
-                    return unsafe { self.run_poseidon_task(task, view) };
+                    return unsafe { self.run_poseidon_task(task, view, commitment_keys) };
                 }
                 task.iter().try_for_each(|&op| {
                     // SAFETY: untagged leaves retain their original raw indices.
-                    unsafe { self.run(&self.ops[op as usize], view) }
+                    unsafe { self.run(&self.ops[op as usize], view, commitment_keys) }
                 })
             })?;
         }
@@ -1744,13 +2635,56 @@ impl Plan {
         for op in &self.ops {
             match op {
                 Op::Hint(hint) => {
-                    if self.terms[hint.input()].iter().any(|t| !ready[t.wire()]) {
-                        return false;
+                    for &expr in &self.hint_inputs[hint.inputs()] {
+                        if self.terms[range_of(expr)].iter().any(|t| !ready[t.wire()]) {
+                            return false;
+                        }
                     }
                     for wire in hint.outputs() {
                         if !write(&mut ready, wire) {
                             return false;
                         }
+                    }
+                }
+                Op::RowLookup(rl) => {
+                    if self.terms[rl.index()].iter().any(|t| !ready[t.wire()]) {
+                        return false;
+                    }
+                    if let LookupTable::Dynamic { wires, .. } = &self.tables[rl.table as usize] {
+                        if wires.iter().any(|&w| !ready[w as usize]) {
+                            return false;
+                        }
+                    }
+                    for wire in rl.outputs() {
+                        if !write(&mut ready, wire) {
+                            return false;
+                        }
+                    }
+                }
+                Op::BatchInverse(bi) => {
+                    for &expr in &self.hint_inputs[bi.inputs()] {
+                        if self.terms[range_of(expr)].iter().any(|t| !ready[t.wire()]) {
+                            return false;
+                        }
+                    }
+                    for wire in bi.outputs() {
+                        if !write(&mut ready, wire) {
+                            return false;
+                        }
+                    }
+                }
+                Op::Bsb22Commit(c) => {
+                    let cp = &self.commitments[c.index as usize];
+                    if cp
+                        .public_committed
+                        .iter()
+                        .chain(&cp.private_committed)
+                        .any(|&w| !ready[w as usize])
+                    {
+                        return false;
+                    }
+                    if !write(&mut ready, c.output_wire as usize) {
+                        return false;
                     }
                 }
                 Op::Constraint(step) => {
@@ -2134,18 +3068,23 @@ impl Plan {
     /// # Safety
     /// Every read is initialized, and the schedule orders all writers
     /// before readers. Distinct tasks write disjoint wires, slots and rows.
-    unsafe fn execute_schedule(&self, schedule: &Schedule, v: View) -> Result<(), SolveError> {
+    unsafe fn execute_schedule(
+        &self,
+        schedule: &Schedule,
+        v: View,
+        commitment_keys: &[CommitmentKey],
+    ) -> Result<(), SolveError> {
         let claims = solver_task_claims();
         let serial = |task: &[u32]| -> Result<(), SolveError> {
             #[cfg(all(zopro_sparse_poseidon, not(target_os = "ios")))]
             if self.poseidon_task(task) {
                 // SAFETY: only prepared, encoding-eligible leaves carry tags.
-                return unsafe { self.run_poseidon_task(task, v) };
+                return unsafe { self.run_poseidon_task(task, v, commitment_keys) };
             }
             for &op in task {
                 // SAFETY: operations retain program order within a task.
                 unsafe {
-                    self.run(&self.ops[op as usize], v)?;
+                    self.run(&self.ops[op as usize], v, commitment_keys)?;
                 }
             }
             Ok(())
@@ -2169,7 +3108,27 @@ impl Plan {
     fn reads(&self, op: &Op, out: &mut Vec<usize>) {
         out.clear();
         match op {
-            Op::Hint(hint) => out.extend(self.terms[hint.input()].iter().map(|t| t.wire())),
+            Op::Hint(hint) => {
+                for &expr in &self.hint_inputs[hint.inputs()] {
+                    out.extend(self.terms[range_of(expr)].iter().map(|t| t.wire()));
+                }
+            }
+            Op::RowLookup(rl) => {
+                out.extend(self.terms[rl.index()].iter().map(|t| t.wire()));
+                if let LookupTable::Dynamic { wires, .. } = &self.tables[rl.table as usize] {
+                    out.extend(wires.iter().map(|&w| w as usize));
+                }
+            }
+            Op::BatchInverse(bi) => {
+                for &expr in &self.hint_inputs[bi.inputs()] {
+                    out.extend(self.terms[range_of(expr)].iter().map(|t| t.wire()));
+                }
+            }
+            Op::Bsb22Commit(c) => {
+                let cp = &self.commitments[c.index as usize];
+                out.extend(cp.public_committed.iter().map(|&w| w as usize));
+                out.extend(cp.private_committed.iter().map(|&w| w as usize));
+            }
             Op::Constraint(step) => {
                 for sum in &self.sums[step.sums()] {
                     out.push(sum.term.wire());
@@ -2200,6 +3159,9 @@ impl Plan {
     fn writes(&self, op: &Op) -> Vec<usize> {
         match op {
             Op::Hint(hint) => hint.outputs().collect(),
+            Op::RowLookup(rl) => rl.outputs().collect(),
+            Op::BatchInverse(bi) => bi.outputs().collect(),
+            Op::Bsb22Commit(c) => vec![c.output_wire as usize],
             Op::Constraint(step) => step
                 .assignment
                 .iter()
@@ -2214,7 +3176,12 @@ impl Plan {
     /// # Safety
     /// `v` points at the solve's vectors, and every wire the op reads is
     /// written (by an earlier op of the same thread, or before the epoch).
-    unsafe fn run(&self, op: &Op, v: View) -> Result<(), SolveError> {
+    unsafe fn run(
+        &self,
+        op: &Op,
+        v: View,
+        commitment_keys: &[CommitmentKey],
+    ) -> Result<(), SolveError> {
         let get = |i: usize| unsafe { *v.w.add(i) };
         let set = |i: usize, value: Fr| unsafe { *v.w.add(i) = value };
         let term_value = |term: &Term| -> Fr {
@@ -2228,24 +3195,140 @@ impl Plan {
                 _ => self.coefficients[term.coefficient()] * get(term.wire()),
             }
         };
+        let eval_range = |range: Range<usize>| -> Fr {
+            let mut value = Fr::ZERO;
+            for term in &self.terms[range] {
+                value += term_value(term);
+            }
+            value
+        };
         let step = match op {
             Op::Constraint(step) => step,
             Op::Hint(hint) => {
-                let mut value = Fr::ZERO;
-                for term in &self.terms[hint.input()] {
-                    value += term_value(term);
+                let exprs = &self.hint_inputs[hint.inputs()];
+                let outputs_range = hint.outputs();
+                if matches!(hint.kind, HintKind::InvZero) && exprs.len() == 1 {
+                    let value = eval_range(range_of(exprs[0]));
+                    set(outputs_range.start, value.inverse().unwrap_or(Fr::ZERO));
+                    return Ok(());
                 }
-                match hint.kind {
-                    HintKind::InvZero => {
-                        set(hint.outputs().start, value.inverse().unwrap_or(Fr::ZERO))
+                if matches!(hint.kind, HintKind::Bits) && exprs.len() == 1 {
+                    let bits = eval_range(range_of(exprs[0])).to_canonical();
+                    for (i, wire) in outputs_range.enumerate() {
+                        set(
+                            wire,
+                            if (bits[i / 64] >> (i % 64)) & 1 == 1 {
+                                Fr::ONE
+                            } else {
+                                Fr::ZERO
+                            },
+                        );
                     }
-                    HintKind::Bits => {
-                        let bits = value.to_canonical();
-                        for (i, wire) in hint.outputs().enumerate() {
-                            set(wire, if (bits[i / 64] >> (i % 64)) & 1 == 1 { Fr::ONE } else { Fr::ZERO });
+                    return Ok(());
+                }
+                let inputs: Vec<Fr> = exprs.iter().map(|&r| eval_range(range_of(r))).collect();
+                let mut outs = vec![Fr::ZERO; outputs_range.len()];
+                hints::eval(hint.kind, &inputs, &mut outs).map_err(SolveError::Witness)?;
+                for (wire, val) in outputs_range.zip(outs) {
+                    set(wire, val);
+                }
+                return Ok(());
+            }
+            Op::RowLookup(rl) => {
+                let idx_val = eval_range(rl.index());
+                let limbs = idx_val.to_canonical();
+                let idx = if limbs[1] == 0 && limbs[2] == 0 && limbs[3] == 0 {
+                    usize::try_from(limbs[0]).ok()
+                } else {
+                    None
+                };
+                let out_start = rl.outputs().start;
+                match &self.tables[rl.table as usize] {
+                    LookupTable::Const {
+                        nb_rows,
+                        nb_cols,
+                        values,
+                    } => {
+                        let nb_cols = *nb_cols as usize;
+                        if let Some(i) = idx.filter(|&i| i < *nb_rows as usize) {
+                            let row = &values[i * nb_cols..(i + 1) * nb_cols];
+                            for (j, &val) in row.iter().enumerate() {
+                                set(out_start + j, val);
+                            }
+                        } else {
+                            for j in 0..nb_cols {
+                                set(out_start + j, Fr::ZERO);
+                            }
+                        }
+                    }
+                    LookupTable::Dynamic {
+                        nb_rows,
+                        nb_cols,
+                        exprs,
+                        ..
+                    } => {
+                        let nb_cols = *nb_cols as usize;
+                        if let Some(i) = idx.filter(|&i| i < *nb_rows as usize) {
+                            let row = &exprs[i * nb_cols..(i + 1) * nb_cols];
+                            for (j, &expr) in row.iter().enumerate() {
+                                set(out_start + j, eval_range(range_of(expr)));
+                            }
+                        } else {
+                            for j in 0..nb_cols {
+                                set(out_start + j, Fr::ZERO);
+                            }
                         }
                     }
                 }
+                return Ok(());
+            }
+            Op::BatchInverse(bi) => {
+                let exprs = &self.hint_inputs[bi.inputs()];
+                let n = exprs.len();
+                let out_start = bi.outputs().start;
+                let mut vals = Vec::with_capacity(n);
+                let mut prefix = Vec::with_capacity(n);
+                let mut acc = Fr::ONE;
+                for &expr in exprs {
+                    let val = eval_range(range_of(expr));
+                    vals.push(val);
+                    if val.is_zero() {
+                        prefix.push(Fr::ZERO);
+                    } else {
+                        prefix.push(acc);
+                        acc *= val;
+                    }
+                }
+                let mut inv_acc = acc.inverse().unwrap_or(Fr::ZERO);
+                for i in (0..n).rev() {
+                    if prefix[i].is_zero() {
+                        set(out_start + i, Fr::ZERO);
+                    } else {
+                        set(out_start + i, prefix[i] * inv_acc);
+                        inv_acc *= vals[i];
+                    }
+                }
+                return Ok(());
+            }
+            Op::Bsb22Commit(c) => {
+                let idx = c.index as usize;
+                let cp = &self.commitments[idx];
+                let ck = &commitment_keys[idx];
+                let priv_vals: Vec<Fr> = cp
+                    .private_committed
+                    .iter()
+                    .map(|&wire| get(wire as usize))
+                    .collect();
+                let c_point = crate::msm_g1(&ck.basis, &priv_vals).to_affine();
+                // SAFETY: each Bsb22Commit has a unique index < self.commitments.len().
+                unsafe { *v.commitments.add(idx) = c_point };
+                let mut preimage = Vec::with_capacity(64 + 32 * cp.public_committed.len());
+                preimage.extend_from_slice(&crate::bsb22::raw_g1_bytes(&c_point));
+                for &wire in &cp.public_committed {
+                    preimage.extend_from_slice(&get(wire as usize).to_be_bytes());
+                }
+                let challenge = crate::bsb22::hash_to_fr(&preimage, crate::bsb22::COMMITMENT_DST);
+                set(c.output_wire as usize, challenge);
                 return Ok(());
             }
         };
@@ -2412,15 +3495,25 @@ fn dot8(coefficients: [Fr; 8], values: [Fr; 8]) -> Fr {
 #[cfg(not(target_arch = "wasm32"))]
 impl Plan {
     pub(crate) fn private_value_indices(&self, slots: &[usize]) -> Vec<u32> {
-        (self.n_public..self.n_wires)
-            .chain(slots.iter().copied())
-            .map(|i| i as u32)
-            .collect()
+        match &self.k_indices {
+            None => (self.n_public..self.n_wires)
+                .chain(slots.iter().copied())
+                .map(|i| i as u32)
+                .collect(),
+            Some(indices) => indices
+                .iter()
+                .copied()
+                .chain(slots.iter().map(|&i| i as u32))
+                .collect(),
+        }
     }
     pub(crate) fn value_count(&self) -> usize {
         self.n_wires + self.n_slots
     }
     pub(crate) fn equal_wire_groups(&self) -> Vec<[usize; 4]> {
+        if !self.commitments.is_empty() || !self.tables.is_empty() {
+            return Vec::new();
+        }
         // This optional metadata requires unique, initialized producers.
         // Incomplete legacy images retain the original MSM path.
         if !*self.definite.get_or_init(|| self.definitely_writes_all()) {
@@ -2459,16 +3552,19 @@ impl Plan {
                         Op::Hint(h) => {
                             key.extend([
                                 0,
-                                match h.kind {
-                                    HintKind::InvZero => 0,
-                                    HintKind::Bits => 1,
-                                },
-                                h.input().len() as u32,
+                                h.kind as u32,
+                                h.inputs().len() as u32,
                                 h.outputs().len() as u32,
                             ]);
-                            for t in &self.terms[h.input()] {
-                                term(&mut key, t);
+                            for &r in &self.hint_inputs[h.inputs()] {
+                                key.push(range_of(r).len() as u32);
+                                for t in &self.terms[range_of(r)] {
+                                    term(&mut key, t);
+                                }
                             }
+                        }
+                        Op::RowLookup(_) | Op::BatchInverse(_) | Op::Bsb22Commit(_) => {
+                            return Vec::new();
                         }
                         Op::Constraint(s) => {
                             key.extend([1, s.sums().len() as u32]);
@@ -2922,9 +4018,13 @@ mod tests {
                 n_public: 2,
                 a_indices: Vec::new(),
                 b_indices: Vec::new(),
+                k_indices: None,
+                commitments: Vec::new(),
+                tables: Vec::new(),
                 coefficients,
                 inverses: Inverses::default(),
                 terms,
+                hint_inputs: Vec::new(),
                 sums: crate::Store::Owned(sums),
                 n_slots: branches,
                 n_constraints: branches + 3,
@@ -3005,15 +4105,16 @@ mod tests {
                 } else {
                     core::ptr::null_mut()
                 },
+                commitments: core::ptr::null_mut(),
             };
             let result = if let Some(schedule) = schedule {
                 // SAFETY: the checked schedule owns all writes and orders dependencies.
-                unsafe { plan.execute_schedule(schedule, view) }
+                unsafe { plan.execute_schedule(schedule, view, &[]) }
             } else {
                 let mut result = Ok(());
                 for op in &plan.ops {
                     // SAFETY: the synthetic plan is in dependency order.
-                    if let Err(error) = unsafe { plan.run(op, view) } {
+                    if let Err(error) = unsafe { plan.run(op, view, &[]) } {
                         result = Err(error);
                         break;
                     }
@@ -3102,9 +4203,10 @@ mod tests {
                     a: a.as_mut_ptr(),
                     b: b.as_mut_ptr(),
                     c: c.as_mut_ptr(),
+                    commitments: core::ptr::null_mut(),
                 };
                 for op in &plan.ops {
-                    unsafe { plan.run(op, v).unwrap() };
+                    unsafe { plan.run(op, v, &[]).unwrap() };
                 }
                 w.truncate(plan.n_wires);
                 [w, a, b, c]
@@ -3145,14 +4247,15 @@ mod tests {
                 scope.spawn(move || {
                     let x = Fr::from(value);
                     let witness = [x * x, x];
-                    let solve =
-                        |inputs: &[Fr]| plan.solve_with_pool(inputs, 4, &[], true, Some(pool));
+                    let solve = |inputs: &[Fr]| {
+                        plan.solve_with_pool(inputs, 4, &[], true, Some(pool), &[])
+                    };
                     assert_eq!(
                         solve(&[Fr::ZERO, x]).err().unwrap(),
                         SolveError::Unsatisfied { constraint: 0 }
                     );
                     let actual = solve(&witness).unwrap();
-                    let expected = plan.solve_in(&witness, 4).unwrap();
+                    let expected = plan.solve_in(&witness, 4, &[]).unwrap();
                     assert_eq!(
                         (actual.w, actual.a, actual.b, actual.c),
                         (expected.w, expected.a, expected.b, expected.c)
@@ -3166,8 +4269,8 @@ mod tests {
     fn solves_and_rejects_invalid_witnesses() {
         let (words, coefficients) = small();
         let plan = Plan::new(&encode_words(&words), &coefficients).unwrap();
-        assert!(plan.matches(3, 2, 2, 2));
-        assert!(!plan.matches(3, 2, 1, 2));
+        assert!(plan.matches(3, 2, 2, 2, &[]));
+        assert!(!plan.matches(3, 2, 1, 2, &[]));
         for x in [Fr::ZERO, Fr::ONE, -Fr::ONE, Fr::from(123456u64)] {
             let solution = plan.solve(&[x * x, x]).unwrap();
             assert_eq!(solution.w, [Fr::ONE, x * x, x, x * x]);
@@ -3201,11 +4304,15 @@ mod tests {
         ] {
             let [a, b, c] = &mut rows;
             let invalid = [x * x + Fr::ONE, x];
-            assert!(plan.solve_with_metal_rows(&invalid, 4, &[], materialize_c, [a, b, &mut c[..c_len]]).is_err());
+            assert!(plan
+                .solve_with_metal_rows(&invalid, 4, &[], materialize_c, [a, b, &mut c[..c_len]], &[])
+                .is_err());
 
             let [a, b, c] = &mut rows;
             let witness = [x * x, x];
-            let solved = plan.solve_with_metal_rows(&witness, 4, &[], materialize_c, [a, b, &mut c[..c_len]]).unwrap();
+            let solved = plan
+                .solve_with_metal_rows(&witness, 4, &[], materialize_c, [a, b, &mut c[..c_len]], &[])
+                .unwrap();
             let reference = plan.solve(&witness).unwrap();
             assert_eq!(solved.w, reference.w);
             assert!(solved.a.is_empty() && solved.b.is_empty() && solved.c.is_empty());
@@ -3435,7 +4542,7 @@ mod tests {
     fn solves_bits_and_inverse_hints() {
         let coefficients = small().1;
         let plan = Plan::new(&encode_words(&with_hints()), &coefficients).unwrap();
-        assert!(plan.matches(3, 4, 4, 4));
+        assert!(plan.matches(3, 4, 4, 4, &[]));
         for x in 1..4u64 {
             let x = Fr::from(x);
             let bit = |i: u32| Fr::from((x.to_canonical()[0] >> i) & 1);
@@ -3647,7 +4754,7 @@ mod tests {
             damaged[at..at + 4].copy_from_slice(&value.to_le_bytes());
             Plan::from_image(&damaged).err()
         };
-        assert_eq!(word(4, IMAGE_VERSION as u32 + 1), Some("unsupported solver image"));
+        assert_eq!(word(4, IMAGE_VERSION_V3 as u32 + 1), Some("unsupported solver image"));
         // The wire count, the first A index, and both words of the first
         // term, past the lists they index.
         assert_eq!(word(8, 0), Some(DAMAGED_IMAGE));

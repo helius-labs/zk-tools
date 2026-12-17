@@ -84,6 +84,8 @@ impl Cubic {
             bs: (decode_g2(&parts[256..384])[0].to_projective() + fixed.beta2.to_projective())
                 .to_affine(),
             krs: (g1(2) + g1(3)).to_affine(),
+            commitments: Vec::new(),
+            commitment_pok: zopro_bn254::G1Affine::IDENTITY,
         };
         assert!(
             verifying_key.verify(&unblinded, &self.public),
