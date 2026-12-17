@@ -214,7 +214,11 @@ impl Prover {
         if !super::is_image(raw) {
             return Err("basis conversion requires a raw source".into());
         }
-        let (artifact, ranges, solver) = parse(raw).ok_or("invalid original raw key")?;
+        let (artifact, ranges, commitment_ranges, solver) =
+            parse(raw).ok_or("invalid original raw key")?;
+        if !commitment_ranges.is_empty() {
+            return Err("CPU basis conversion does not support commitment keys".into());
+        }
         let builder = zopro_core::basis::CpuBasisBuilder::new(
             Points::Mapped(original, ranges),
             artifact.domain,

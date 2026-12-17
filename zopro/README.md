@@ -15,10 +15,11 @@ gnark's encodings. gnark stays offline: a zopro key is built once from a
 gnark constraint system and its keys (`tools/gnark`), and gnark's verifier
 accepts zopro's proofs.
 
-Circuits the kernel proves alone: BN254, no commitments (so not gnark's
-range-check API), and no hints but gnark's `InvZeroHint` (`IsZero`,
-`Inverse`) and `bits.nBits` (`ToBinary`). A key of any other circuit fails
-to build, not to prove.
+Circuits the kernel proves alone: BN254, with or without BSB22 Pedersen
+commitments and `BlueprintBatchInverse`, using gnark's `InvZeroHint`,
+`bits.nBits`, `Randomize`, `Bsb22CommitmentComputePlaceholder`, and Zolana's
+nonnative, lookup, SHA-512, Curve25519 and Ed25519 hints. A key of any other
+circuit fails to build, not to prove.
 
 ```sh
 tools/gnark/pack.sh circuit.r1cs circuit.pk circuit.vk my_circuit my_circuit.zopro

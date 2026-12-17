@@ -1,17 +1,18 @@
 //! The raw form of a loaded key, which a host caches in place of the key
 //! file so a later load skips point decompression and the solver's build:
 //! a magic, the key file's head (without the source program and coefficients
-//! already represented in the solver image,
-//! length-prefixed), zeros to the next multiple of 64 bytes, the five
-//! vectors decompressed into the kernel's encoding, and the kernel's solver
-//! image (length-prefixed). Format 4 uses u64 byte lengths for both the head
-//! and solver; format 3's u32 lengths remain readable. The vectors' sizes are multiples of 64 bytes, so
-//! in a mapped raw form each starts aligned and the key reads its points in
-//! place (`Prover::load_image`). `FORMAT` names the layout; a host keeps a
-//! raw form only beside the format that wrote it.
+//! already represented in the solver image, length-prefixed), zeros to the
+//! next multiple of 64 bytes, the five vectors (and any BSB22 commitment
+//! basis/sigma vectors) decompressed into the kernel's encoding, and the
+//! kernel's solver image (length-prefixed). Format 4 uses u64 byte lengths
+//! for both the head and solver; format 3's u32 lengths remain readable.
+//! The vectors' sizes are multiples of 64 bytes, so in a mapped raw form
+//! each starts aligned and the key reads its points in place
+//! (`Prover::load_image`). `FORMAT` names the layout; a host keeps a raw
+//! form only beside the format that wrote it.
 use std::io::{self, Write};
 
-use zopro_core::{artifact::Artifact, Image, Points};
+use zopro_core::{artifact::Artifact, ByteRange, CommitmentPoints, Image, Points};
 
 use crate::Prover;
 
@@ -25,10 +26,11 @@ fn is_image(bytes: &[u8]) -> bool {
 }
 
 /// What a raw form needs from a load of the key file: its head and the
-/// decompressed vectors.
+/// decompressed vectors (plus any commitment vectors).
 pub struct Source {
     head: Vec<u8>,
     vectors: [Vec<u8>; 5],
+    commitments: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
 impl Source {
@@ -36,8 +38,14 @@ impl Source {
     pub fn export(self, prover: &Prover) -> Vec<u8> {
         let image = prover.solver_image().unwrap_or_default();
         let [a, b, k, z, b2] = &self.vectors;
+        let commitments: Vec<(&[u8], &[u8])> = self
+            .commitments
+            .iter()
+            .map(|(basis, sigma)| (basis.as_slice(), sigma.as_slice()))
+            .collect();
         let mut out = Vec::new();
-        write(&mut out, &self.head, [a, b, k, z, b2], &image).expect("a vector takes every write");
+        write(&mut out, &self.head, [a, b, k, z, b2], &commitments, &image)
+            .expect("a vector takes every write");
         out
     }
 }
@@ -47,10 +55,25 @@ impl Prover {
     /// form, with none.
     pub fn load_cacheable(bytes: &[u8]) -> Result<(Self, Option<Source>), String> {
         if is_image(bytes) {
-            let (artifact, ranges, image) = parse(bytes).ok_or("a damaged raw key")?;
+            let (artifact, ranges, commitment_ranges, image) =
+                parse(bytes).ok_or("a damaged raw key")?;
             let vectors = ranges.map(|(at, len)| &bytes[at..at + len]);
+            let commitments: Vec<(&[u8], &[u8])> = commitment_ranges
+                .iter()
+                .map(|&(basis, sigma)| {
+                    (
+                        &bytes[basis.0..basis.0 + basis.1],
+                        &bytes[sigma.0..sigma.0 + sigma.1],
+                    )
+                })
+                .collect();
             return Ok((
-                Self::from_artifact(&artifact, Points::Kernel(vectors), Some(image))?,
+                Self::from_artifact_with_commitments(
+                    &artifact,
+                    Points::Kernel(vectors),
+                    CommitmentPoints::Kernel(&commitments),
+                    Some(image),
+                )?,
                 None,
             ));
         }
@@ -70,11 +93,22 @@ impl Prover {
         if (0..5).any(|i| vectors[i].len() != artifact.points[i] as usize * sizes[i]) {
             return Err("decompressed vectors that are not the key's".into());
         }
+        let commitments = artifact.commitment_vectors()?;
+        let commitment_slices: Vec<(&[u8], &[u8])> = commitments
+            .iter()
+            .map(|(basis, sigma)| (basis.as_slice(), sigma.as_slice()))
+            .collect();
         let [a, b, k, z, b2] = &vectors;
-        let prover = Self::from_artifact(&artifact, Points::Kernel([a, b, k, z, b2]), None)?;
+        let prover = Self::from_artifact_with_commitments(
+            &artifact,
+            Points::Kernel([a, b, k, z, b2]),
+            CommitmentPoints::Kernel(&commitment_slices),
+            None,
+        )?;
         let source = Source {
             head: bytes[..at].to_vec(),
             vectors,
+            commitments,
         };
         Ok((prover, source))
     }
@@ -96,8 +130,14 @@ impl Prover {
         if !is_image(bytes) {
             return Err("not a raw zopro key".into());
         }
-        let (artifact, ranges, solver) = parse(bytes).ok_or("a damaged raw key")?;
-        Self::from_artifact(&artifact, Points::Mapped(&image, ranges), Some(solver))
+        let (artifact, ranges, commitment_ranges, solver) =
+            parse(bytes).ok_or("a damaged raw key")?;
+        Self::from_artifact_with_commitments(
+            &artifact,
+            Points::Mapped(&image, ranges),
+            CommitmentPoints::Mapped(&image, &commitment_ranges),
+            Some(solver),
+        )
     }
 
     /// Writes the raw form of the key file `key` to `out` without loading
@@ -126,14 +166,28 @@ impl Prover {
         for vector in [parts.a, parts.b, parts.k, parts.z, parts.b2] {
             out.write_all(vector).map_err(|e| e.to_string())?;
         }
+        for &(basis, sigma) in parts.commitments {
+            out.write_all(basis).map_err(|e| e.to_string())?;
+            out.write_all(sigma).map_err(|e| e.to_string())?;
+        }
         parts.write_solver_image(out)
     }
 }
 
-fn write(out: &mut impl Write, head: &[u8], vectors: [&[u8]; 5], image: &[u8]) -> io::Result<()> {
+fn write(
+    out: &mut impl Write,
+    head: &[u8],
+    vectors: [&[u8]; 5],
+    commitments: &[(&[u8], &[u8])],
+    image: &[u8],
+) -> io::Result<()> {
     write_head(out, head)?;
     for vector in vectors {
         out.write_all(vector)?;
+    }
+    for &(basis, sigma) in commitments {
+        out.write_all(basis)?;
+        out.write_all(sigma)?;
     }
     write_tail(out, image)
 }
@@ -165,9 +219,16 @@ fn padding(at: usize) -> usize {
     (ALIGN - at % ALIGN) % ALIGN
 }
 
-/// The raw form's key head, its vectors' byte ranges and its solver image,
-/// when it is whole.
-fn parse(raw: &[u8]) -> Option<(Artifact<'_>, [(usize, usize); 5], &[u8])> {
+type ParsedRaw<'a> = (
+    Artifact<'a>,
+    [(usize, usize); 5],
+    Vec<(ByteRange, ByteRange)>,
+    &'a [u8],
+);
+
+/// The raw form's key head, its vectors' byte ranges, its commitment
+/// vectors' byte ranges and its solver image, when it is whole.
+fn parse(raw: &[u8]) -> Option<ParsedRaw<'_>> {
     if !is_image(raw) {
         return None;
     }
@@ -190,9 +251,18 @@ fn parse(raw: &[u8]) -> Option<(Artifact<'_>, [(usize, usize); 5], &[u8])> {
         reader.take(len)?;
         ranges[i] = (at, len);
     }
+    let mut commitment_ranges = Vec::with_capacity(artifact.commitment_points.len());
+    for &count in &artifact.commitment_points {
+        let len = (count as usize).checked_mul(64)?;
+        let basis_at = reader.at;
+        reader.take(len)?;
+        let sigma_at = reader.at;
+        reader.take(len)?;
+        commitment_ranges.push(((basis_at, len), (sigma_at, len)));
+    }
     let image_len = reader.length(wide)?;
     let image = reader.take(image_len)?;
-    (reader.at == raw.len()).then_some((artifact, ranges, image))
+    (reader.at == raw.len()).then_some((artifact, ranges, commitment_ranges, image))
 }
 
 struct Reader<'a> {

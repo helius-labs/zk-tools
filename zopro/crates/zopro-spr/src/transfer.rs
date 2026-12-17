@@ -1,15 +1,15 @@
-//! The transfer requests (`transfer-confidential`, `transfer-ring`,
-//! `transfer-ring-authority`) onto the spp_transaction circuits' inputs, as
-//! the Go prover's transfer_eddsa package does: the same checks, the same
-//! defaults, no hashing. The client computes every value, the signer vector
-//! included (the owner signers, deduplicated and zero-padded, without the fee
-//! payer).
+//! The transfer requests (`transfer-confidential`, `transfer-confidential-eddsa`,
+//! `transfer-ring`, `transfer-eddsa-ring`, `transfer-ring-authority`) onto the
+//! spp_transaction circuits' inputs, as the Go prover's transfer_eddsa package
+//! does: the same checks, the same defaults, no hashing. The client computes
+//! every value, the signer vector included (the owner signers, deduplicated
+//! and zero-padded, without the fee payer).
 use serde_json::Value;
 use zopro_bn254::Fr;
 
 use crate::{
     Assignment, Circuit,
-    request::{self, Error, count, element, elements, is_zero, object, small},
+    request::{self, Error, count, element, elements, exact_bytes, is_zero, object, small},
 };
 
 const INPUT_TREES: usize = 5;
@@ -42,6 +42,63 @@ const REQUEST_FIELDS: &[&str] = &[
     "cacheIsCached",
     "cacheReadIndex",
     "publicInputHash",
+];
+const CONFIDENTIAL_EDDSA_FIELDS: &[&str] = &[
+    "circuitType",
+    "nInputs",
+    "nOutputs",
+    "inputs",
+    "outputs",
+    "treeSlots",
+    "outputTreeId",
+    "externalDataHash",
+    "privateTxHash",
+    "blindingSeed",
+    "publicAssets",
+    "publicAmounts",
+    "ringProgramId",
+    "signerPkHashes",
+    "inputFlags",
+    "publishedOutputOwnerPkHashes",
+    "cacheTreeId",
+    "cacheReadHashChain",
+    "cacheReadHashes",
+    "cacheIsCached",
+    "cacheReadIndex",
+    "publicInputHash",
+    "ownerPublicKey",
+    "ownerSignature",
+    "messageHashLow",
+    "messageHashHigh",
+];
+const ANONYMOUS_EDDSA_FIELDS: &[&str] = &[
+    "circuitType",
+    "nInputs",
+    "nOutputs",
+    "inputs",
+    "outputs",
+    "treeSlots",
+    "outputTreeId",
+    "externalDataHash",
+    "privateTxHash",
+    "blindingSeed",
+    "publicAssets",
+    "publicAmounts",
+    "ringProgramId",
+    "signerPkHashes",
+    "inputFlags",
+    "publishedOutputOwnerPkHashes",
+    "cacheTreeId",
+    "cacheReadHashChain",
+    "cacheReadHashes",
+    "cacheIsCached",
+    "cacheReadIndex",
+    "publicInputHash",
+    "ownerPublicKey",
+    "ownerSignature",
+    "messageHashLow",
+    "messageHashHigh",
+    "defaultOwnerPkHash",
 ];
 const UTXO_FIELDS: &[&str] = &[
     "domain",
@@ -269,7 +326,35 @@ pub fn assign(
     key_outputs: u32,
     names: &[String],
 ) -> Result<Assignment, Error> {
-    let map = object(json, REQUEST_FIELDS)?;
+    let fields = match circuit {
+        Circuit::TransferConfidentialEddsa => CONFIDENTIAL_EDDSA_FIELDS,
+        Circuit::TransferAnonymousRingEddsa => ANONYMOUS_EDDSA_FIELDS,
+        _ => REQUEST_FIELDS,
+    };
+    let map = object(json, fields)?;
+    let eddsa = matches!(
+        circuit,
+        Circuit::TransferConfidentialEddsa | Circuit::TransferAnonymousRingEddsa
+    )
+    .then(|| {
+        let owner_public_key = exact_bytes::<32>(&map["ownerPublicKey"])?;
+        let owner_signature = exact_bytes::<64>(&map["ownerSignature"])?;
+        let message_hash_low = element(&map["messageHashLow"])?;
+        let message_hash_high = element(&map["messageHashHigh"])?;
+        let default_owner_pk_hash = if circuit == Circuit::TransferAnonymousRingEddsa {
+            Some(element(&map["defaultOwnerPkHash"])?)
+        } else {
+            None
+        };
+        Ok::<_, Error>((
+            owner_public_key,
+            owner_signature,
+            message_hash_low,
+            message_hash_high,
+            default_owner_pk_hash,
+        ))
+    })
+    .transpose()?;
     let (n_inputs, n_outputs) = (count(&map["nInputs"])?, count(&map["nOutputs"])?);
     let inputs: Vec<Input> = map["inputs"]
         .as_array()
@@ -387,17 +472,29 @@ pub fn assign(
     assign_tree_slots(&mut a, "Public_TreeSlots", &slots);
     a.set("Public_OutputTreeID".into(), output_tree_id);
     a.set("Public_PrivateTxHash".into(), private_tx_hash);
+    if let Some((_, _, message_hash_low, message_hash_high, default_owner_pk_hash)) = &eddsa {
+        a.set("Public_MessageHashLow".into(), *message_hash_low);
+        a.set("Public_MessageHashHigh".into(), *message_hash_high);
+        if let Some(default_owner) = default_owner_pk_hash {
+            a.set("Public_DefaultOwnerPkHash".into(), *default_owner);
+        }
+    }
     a.set("Public_ExternalDataHash".into(), external_data_hash);
     a.set_all("Public_PublicAssets", &public_assets);
     a.set_all("Public_PublicAmounts", &public_amounts);
-    if circuit != Circuit::TransferConfidential {
+    if !matches!(
+        circuit,
+        Circuit::TransferConfidential | Circuit::TransferConfidentialEddsa
+    ) {
         a.set("Public_RingProgramID".into(), ring_program_id);
     }
     a.set("Public_InputFlags".into(), input_flags);
     a.set_all("Public_SignerPkHashes", &signer_pk_hashes);
     match circuit {
-        Circuit::TransferConfidential => a.set_all("Public_OutputOwnerPkHashes", &published_owners),
-        Circuit::TransferRing => {
+        Circuit::TransferConfidential | Circuit::TransferConfidentialEddsa => {
+            a.set_all("Public_OutputOwnerPkHashes", &published_owners)
+        }
+        Circuit::TransferRing | Circuit::TransferAnonymousRingEddsa => {
             a.set_all("Public_PublishedOutputOwnerPkHashes", &published_owners)
         }
         _ => {}
@@ -432,13 +529,13 @@ pub fn assign(
     for (i, output) in outputs.iter().enumerate() {
         assign_utxo(&mut a, &format!("Private_Outputs_{i}"), &output.utxo);
         match circuit {
-            Circuit::TransferConfidential => {
+            Circuit::TransferConfidential | Circuit::TransferConfidentialEddsa => {
                 a.set(
                     format!("Private_OutputNullifierPks_{i}"),
                     output.nullifier_pk,
                 );
             }
-            Circuit::TransferRing => {
+            Circuit::TransferRing | Circuit::TransferAnonymousRingEddsa => {
                 a.set(
                     format!("Private_OutputOwnerPkHashes_{i}"),
                     output.owner_pk_hash,
@@ -452,6 +549,27 @@ pub fn assign(
         }
     }
     a.set("Private_BlindingSeed".into(), blinding_seed);
+    if let Some((owner_public_key, owner_signature, _, _, _)) = eddsa {
+        let (pk_prefix, sig_prefix) = match circuit {
+            Circuit::TransferConfidentialEddsa => {
+                ("Private_OwnerPublicKeys_0", "Private_OwnerSignatures_0")
+            }
+            Circuit::TransferAnonymousRingEddsa => {
+                ("Private_OwnerPublicKey", "Private_OwnerSignature")
+            }
+            _ => unreachable!(),
+        };
+        let pk_vars: Vec<Fr> = owner_public_key
+            .iter()
+            .map(|&b| Fr::from_u64(b as u64))
+            .collect();
+        let sig_vars: Vec<Fr> = owner_signature
+            .iter()
+            .map(|&b| Fr::from_u64(b as u64))
+            .collect();
+        a.set_all(pk_prefix, &pk_vars);
+        a.set_all(sig_prefix, &sig_vars);
+    }
     let _ = request::parse;
     Ok(a)
 }

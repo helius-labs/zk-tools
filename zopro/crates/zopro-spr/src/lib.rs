@@ -44,7 +44,9 @@ pub mod test_support {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Circuit {
     TransferConfidential,
+    TransferConfidentialEddsa,
     TransferRing,
+    TransferAnonymousRingEddsa,
     TransferRingAuthority,
     Merge,
     MergeRing,
@@ -54,7 +56,9 @@ impl Circuit {
     pub fn from_type(circuit_type: &str) -> Option<Self> {
         Some(match circuit_type {
             "transfer-confidential" => Self::TransferConfidential,
+            "transfer-confidential-eddsa" => Self::TransferConfidentialEddsa,
             "transfer-ring" => Self::TransferRing,
+            "transfer-eddsa-ring" => Self::TransferAnonymousRingEddsa,
             "transfer-ring-authority" => Self::TransferRingAuthority,
             "merge" => Self::Merge,
             "merge-ring" => Self::MergeRing,
@@ -62,11 +66,16 @@ impl Circuit {
         })
     }
 
-    /// From a key's name: `transfer_confidential_2_2`, `merge_24_1`,
-    /// `transfer_ring_authority_2_2`, ...
+    /// From a key's name: `transfer_confidential_2_2`,
+    /// `transfer_confidential_eddsa_2_8`, `transfer_eddsa_ring_2_2`,
+    /// `merge_24_1`, `transfer_ring_authority_2_2`, ...
     pub fn from_key_name(name: &str) -> Option<Self> {
-        Some(if name.starts_with("transfer_confidential_") {
+        Some(if name.starts_with("transfer_confidential_eddsa_") {
+            Self::TransferConfidentialEddsa
+        } else if name.starts_with("transfer_confidential_") {
             Self::TransferConfidential
+        } else if name.starts_with("transfer_eddsa_ring_") {
+            Self::TransferAnonymousRingEddsa
         } else if name.starts_with("transfer_ring_authority_") {
             Self::TransferRingAuthority
         } else if name.starts_with("transfer_ring_") {
@@ -230,7 +239,9 @@ impl Prover {
         let (inputs, outputs) = self.shape();
         let assignment: Assignment = match circuit {
             Circuit::TransferConfidential
+            | Circuit::TransferConfidentialEddsa
             | Circuit::TransferRing
+            | Circuit::TransferAnonymousRingEddsa
             | Circuit::TransferRingAuthority => {
                 transfer::assign(&json, circuit, inputs, outputs, self.prover.names())?
             }

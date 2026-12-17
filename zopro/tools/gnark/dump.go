@@ -32,17 +32,20 @@ type headFields struct {
 }
 
 // Dump writes dir/{head,a,b,k,z,b2,program,coefficients,public-names,
-// secret-names} for a constraint system and its keys, and dir/metadata when
-// metadata is not empty: the application's, kept in the zopro key as it is.
-// It fails for a system the kernel cannot prove alone (commitments, or
-// hints other than gnark's InvZeroHint and bits.nBits).
+// secret-names} for a constraint system and its keys, plus
+// dir/commitment-<i>-{basis,sigma} for each BSB22 commitment key, and
+// dir/metadata when metadata is not empty: the application's, kept in the
+// zopro key as it is. It fails for a system the kernel cannot solve alone.
 func Dump(dir string, r1cs *cs.R1CS, pk *native.ProvingKey, vk *native.VerifyingKey, metadata []byte) error {
 	if len(r1cs.Public) == 0 || r1cs.Public[0] != "1" {
 		return errors.New("the first public input is not the constant one")
 	}
-	program := kernelSolverProgram(r1cs, pk.InfinityA, pk.InfinityB)
+	program := kernelSolverProgram(r1cs, pk)
 	if program == nil {
 		return errors.New("the kernel does not solve this constraint system alone")
+	}
+	if len(pk.CommitmentKeys) != len(vk.CommitmentKeys) {
+		return errors.New("proving key and verifying key commitment counts differ")
 	}
 	var raw bytes.Buffer
 	if _, err := vk.WriteRawTo(&raw); err != nil {
@@ -83,6 +86,10 @@ func Dump(dir string, r1cs *cs.R1CS, pk *native.ProvingKey, vk *native.Verifying
 	}
 	if len(metadata) > 0 {
 		files["metadata"] = metadata
+	}
+	for i, ck := range pk.CommitmentKeys {
+		files[fmt.Sprintf("commitment-%d-basis", i)] = bytesOf(ck.Basis)
+		files[fmt.Sprintf("commitment-%d-sigma", i)] = bytesOf(ck.BasisExpSigma)
 	}
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err

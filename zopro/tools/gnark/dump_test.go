@@ -68,3 +68,62 @@ func TestDumpsACircuit(t *testing.T) {
 		t.Fatalf("secret names %q, %v", names, err)
 	}
 }
+
+// committed exercises BSB22 commitments and BlueprintBatchInverse.
+type committed struct {
+	X, Z frontend.Variable
+	Y    frontend.Variable `gnark:",public"`
+}
+
+func (c *committed) Define(api frontend.API) error {
+	committer := api.(frontend.Committer)
+	ch, err := committer.Commit(c.X, c.Z)
+	if err != nil {
+		return err
+	}
+	inv := api.(frontend.BatchInverter).BatchInvert([]frontend.Variable{api.Add(c.X, ch), api.Add(c.Z, ch)})
+	api.AssertIsEqual(api.Mul(inv[0], api.Add(c.X, ch)), 1)
+	api.AssertIsEqual(api.Mul(inv[1], api.Add(c.Z, ch)), 1)
+	api.AssertIsEqual(api.Add(api.Mul(c.X, c.Z), c.X), c.Y)
+	return nil
+}
+
+func TestDumpsACommittedCircuit(t *testing.T) {
+	ccs, err := frontend.Compile(ecc.BN254.ScalarField(), r1cs.NewBuilder, &committed{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pk, vk, err := groth16.Setup(ccs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := os.Getenv("ZOPRO_COMMITTED")
+	if dir == "" {
+		dir = t.TempDir()
+	}
+	if err := Dump(dir, ccs.(*cs.R1CS), pk.(*native.ProvingKey), vk.(*native.VerifyingKey), []byte("committed")); err != nil {
+		t.Fatal(err)
+	}
+	w, err := frontend.NewWitness(&committed{X: 3, Z: 5, Y: 18}, ecc.BN254.ScalarField())
+	if err != nil {
+		t.Fatal(err)
+	}
+	public, err := w.Public()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, data := range map[string][]byte{
+		"witness": EncodeFields(w.Vector().(fr.Vector)),
+		"public":  EncodeFields(public.Vector().(fr.Vector)),
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"head", "program", "commitment-0-basis", "commitment-0-sigma"} {
+		info, err := os.Stat(filepath.Join(dir, name))
+		if err != nil || info.Size() == 0 {
+			t.Fatalf("%s missing or empty: %v", name, err)
+		}
+	}
+}

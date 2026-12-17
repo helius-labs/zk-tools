@@ -92,22 +92,22 @@ pub fn run() {
     }
     let dir = Path::new(&dir);
     let rounds: usize = env::args().nth(2).map(|v| v.parse().unwrap()).unwrap_or(5);
-    let head = zopro_core::dump::Head::read(dir).expect("dump head");
-    let fixed = head.fixed_points();
-    let domain = &head.domain[..];
-    let (a, b, k, z, b2) = (
-        read(dir, "a"),
-        read(dir, "b"),
-        read(dir, "k"),
-        read(dir, "z"),
-        read(dir, "b2"),
-    );
+    let dump = zopro_core::dump::Dump::read(dir).expect("dump");
+    let fixed = dump.head.fixed_points();
+    let domain = &dump.head.domain[..];
+    let [a, b, k, z, b2] = &dump.vectors;
+    let commitments = dump.commitment_slices();
     // What the host holds anyway (gnark's vectors, which the app hands over
     // borrowed): the rest of the peak is the kernel's.
     let inputs_mb = footprint_mb();
 
     let started = Instant::now();
-    let mut key = Key::build(Points::Kernel([&a, &b, &k, &z, &b2]), domain).expect("key");
+    let mut key = Key::build_with_commitments(
+        Points::Kernel([a, b, k, z, b2]),
+        zopro_core::CommitmentPoints::Kernel(&commitments),
+        domain,
+    )
+    .expect("key");
     let key_ms = started.elapsed().as_millis();
     let started = Instant::now();
     // As the mobile SDK does: the solver from its cached image beside the
@@ -117,7 +117,7 @@ pub fn run() {
         Ok(image) => assert!(key.set_solver_image(&image), "solver image"),
         Err(_) => {
             assert!(
-                key.set_solver(&read(dir, "program"), &read(dir, "coefficients")),
+                key.set_solver(&dump.program, &dump.coefficients),
                 "solver plan"
             );
             if env::var("ZOPRO_CACHE_SOLVER").is_ok_and(|v| v == "1") {
@@ -947,14 +947,20 @@ fn cpu_msm(dir: &Path) {
 /// key (see `zopro_core::dump`; `tools/gnark` writes dumps).
 fn pack_dump(dir: &Path, name: &str, out: &Path) {
     let dump = zopro_core::dump::Dump::read(dir).expect("dump");
-    let parts = dump.parts(name);
     let started = Instant::now();
-    let bytes = zopro_core::artifact::pack(&parts).expect("pack");
+    let bytes = dump.pack(name).expect("pack");
     fs::write(out, &bytes).expect("write the key");
+    let commitment_points: usize = dump
+        .commitments
+        .iter()
+        .map(|(basis, sigma)| (basis.len() + sigma.len()) / 64)
+        .sum();
     println!(
         "ZOPRO pack {name} bytes={} points={} ms={}",
         bytes.len(),
-        dump.vectors[..4].iter().map(Vec::len).sum::<usize>() / 64 + dump.vectors[4].len() / 128,
+        dump.vectors[..4].iter().map(Vec::len).sum::<usize>() / 64
+            + dump.vectors[4].len() / 128
+            + commitment_points,
         started.elapsed().as_millis()
     );
 }

@@ -11,11 +11,13 @@
 //! verifying key, the inputs' names (public then secret, newline-separated,
 //! the constant one apart), the kernel's solver program and the constraint
 //! coefficients, both deflated (the program is the bulk of a key and
-//! shrinks six times) — and the vectors A, B, K, Z (G1) and B2 (G2) in
-//! gnark's compressed point encoding. The fixed points must be the
-//! verifying key's: `pack` and `fixed_points` refuse a key whose are not,
+//! shrinks six times) — (in format 4, the BSB22 commitment count and each
+//! commitment's G1 point count as u32s) — and the vectors A, B, K, Z (G1)
+//! and B2 (G2) (and in format 4, each commitment's basis and sigma G1
+//! vectors) in gnark's compressed point encoding. The fixed points must be
+//! the verifying key's: `pack` and `fixed_points` refuse a key whose are not,
 //! since a prover blinds its proofs with them. A host parses the program
-//! once and may cache the kernel's solver image. Format 3 uses u64 byte
+//! once and may cache the kernel's solver image. Format 3 and 4 use u64 byte
 //! lengths for the six blobs; format 2's u32 lengths remain readable.
 use rayon::prelude::*;
 
@@ -23,10 +25,11 @@ use crate::{
     decode_g1, decode_g2, decompress,
     groth16::FixedPoints,
     verify::{compress_g1, compress_g2, VerifyingKey},
-    Key, Points,
+    CommitmentPoints, Key, Points,
 };
 
 const MAGIC: &[u8; 16] = b"zopro-key\0\0\0\0\0\0\0";
+const COMMITMENT_FORMAT: u32 = 4;
 const FORMAT: u32 = 3;
 const LEGACY_FORMAT: u32 = 2;
 /// The fixed part after the magic: 9 u32s, the fixed points and the
@@ -36,6 +39,10 @@ const FIXED: usize = 16 + 9 * 4 + 448 + 64;
 /// level 4 up, in a tenth of level 9's time.
 const DEFLATE_LEVEL: u8 = 6;
 
+/// Decompressed `(basis, sigma)` kernel-encoded G1 vectors for one BSB22
+/// commitment.
+pub type CommitmentVectors = (Vec<u8>, Vec<u8>);
+
 /// A parsed key file, borrowing its bytes.
 pub struct Artifact<'a> {
     /// Public inputs, the constant one included.
@@ -44,6 +51,9 @@ pub struct Artifact<'a> {
     pub constraints: u32,
     /// The vectors' lengths in points: a, b, k, z, b2.
     pub points: [u32; 5],
+    /// Each BSB22 commitment's length in G1 points (basis and sigma have the
+    /// same length). Empty in formats 2 and 3.
+    pub commitment_points: Vec<u32>,
     pub fixed: &'a [u8],
     pub domain: &'a [u8],
     pub name: &'a str,
@@ -60,6 +70,8 @@ pub struct Artifact<'a> {
     pub k: &'a [u8],
     pub z: &'a [u8],
     pub b2: &'a [u8],
+    /// Compressed `(basis, sigma)` G1 point vectors per BSB22 commitment.
+    pub commitments: Vec<(&'a [u8], &'a [u8])>,
 }
 
 /// What `pack` takes: the kernel's inputs as gnark hands them over (the
@@ -84,6 +96,8 @@ pub struct Parts<'a> {
     pub k: &'a [u8],
     pub z: &'a [u8],
     pub b2: &'a [u8],
+    /// Each BSB22 commitment's `(basis, sigma)` in the kernel's encoding.
+    pub commitments: &'a [(&'a [u8], &'a [u8])],
     /// The kernel's solver program and the constraint coefficients.
     pub program: &'a [u8],
     pub coefficients: &'a [u8],
@@ -101,11 +115,17 @@ impl Parts<'_> {
     /// allocation holding the complete serialized plan is needed.
     pub fn write_solver_image(&self, out: &mut impl std::io::Write) -> Result<(), String> {
         let plan = crate::solver::Plan::new(self.program, self.coefficients)?;
+        let commitment_lens: Vec<usize> = self
+            .commitments
+            .iter()
+            .map(|&(basis, _)| basis.len() / 64)
+            .collect();
         if !plan.matches(
             self.a.len() / 64,
             self.b.len() / 64,
             self.k.len() / 64,
             self.z.len() / 64 + 1,
+            &commitment_lens,
         ) {
             return Err("the key's program does not match its points".into());
         }
@@ -131,10 +151,14 @@ pub fn pack(parts: &Parts) -> Result<Vec<u8>, String> {
     {
         return Err("the names do not match the input counts".into());
     }
-    VerifyingKey::decode_raw(parts.verifying_key)?;
+    let vk = VerifyingKey::decode_raw(parts.verifying_key)?;
+    if vk.commitments() != parts.commitments.len() {
+        return Err("commitment key count does not match verifying key".into());
+    }
     check_fixed(parts.fixed, parts.verifying_key)?;
-    let mut key = Key::build(
+    let mut key = Key::build_with_commitments(
         Points::Kernel([parts.a, parts.b, parts.k, parts.z, parts.b2]),
+        CommitmentPoints::Kernel(parts.commitments),
         parts.domain,
     )?;
     if !key.set_solver(parts.program, parts.coefficients) {
@@ -156,6 +180,10 @@ pub fn pack(parts: &Parts) -> Result<Vec<u8>, String> {
     for vector in [&a, &b, &k, &z, &b2] {
         out.extend_from_slice(vector);
     }
+    for &(basis, sigma) in parts.commitments {
+        out.extend_from_slice(&g1(basis));
+        out.extend_from_slice(&g1(sigma));
+    }
     Ok(out)
 }
 
@@ -175,7 +203,10 @@ fn pack_head_inner(parts: &Parts, keep_program: bool) -> Result<Vec<u8>, String>
     {
         return Err("the names do not match the input counts".into());
     }
-    VerifyingKey::decode_raw(parts.verifying_key)?;
+    let vk = VerifyingKey::decode_raw(parts.verifying_key)?;
+    if vk.commitments() != parts.commitments.len() {
+        return Err("commitment key count does not match verifying key".into());
+    }
     check_fixed(parts.fixed, parts.verifying_key)?;
     let vectors = [parts.a, parts.b, parts.k, parts.z, parts.b2];
     let mut counts = [0u32; 5];
@@ -185,6 +216,14 @@ fn pack_head_inner(parts: &Parts, keep_program: bool) -> Result<Vec<u8>, String>
             return Err("partial point in key vector".into());
         }
         counts[i] = u32::try_from(vector.len() / size).map_err(|_| "too many key points")?;
+    }
+    let mut commitment_counts = Vec::with_capacity(parts.commitments.len());
+    for &(basis, sigma) in parts.commitments {
+        if basis.len() % 64 != 0 || basis.len() != sigma.len() {
+            return Err("partial point in commitment vector".into());
+        }
+        commitment_counts
+            .push(u32::try_from(basis.len() / 64).map_err(|_| "too many commitment points")?);
     }
     let program = if keep_program {
         miniz_oxide::deflate::compress_to_vec(parts.program, DEFLATE_LEVEL)
@@ -202,25 +241,46 @@ fn pack_head_inner(parts: &Parts, keep_program: bool) -> Result<Vec<u8>, String>
         .chain(parts.secret_names)
         .map(|n| format!("{n}\n"))
         .collect::<String>();
-    Ok(encode_head([
-        parts.public,
-        parts.secret,
-        parts.constraints,
-        counts[0], counts[1], counts[2], counts[3], counts[4],
-    ], parts.fixed, parts.domain, [
-        parts.name.as_bytes(),
-        parts.metadata,
-        parts.verifying_key,
-        names.as_bytes(),
-        &program,
-        &coefficients,
-    ]))
+    Ok(encode_head(
+        [
+            parts.public,
+            parts.secret,
+            parts.constraints,
+            counts[0],
+            counts[1],
+            counts[2],
+            counts[3],
+            counts[4],
+        ],
+        parts.fixed,
+        parts.domain,
+        [
+            parts.name.as_bytes(),
+            parts.metadata,
+            parts.verifying_key,
+            names.as_bytes(),
+            &program,
+            &coefficients,
+        ],
+        &commitment_counts,
+    ))
 }
 
-fn encode_head(counts: [u32; 8], fixed: &[u8], domain: &[u8], blobs: [&[u8]; 6]) -> Vec<u8> {
+fn encode_head(
+    counts: [u32; 8],
+    fixed: &[u8],
+    domain: &[u8],
+    blobs: [&[u8]; 6],
+    commitment_points: &[u32],
+) -> Vec<u8> {
+    let format = if commitment_points.is_empty() {
+        FORMAT
+    } else {
+        COMMITMENT_FORMAT
+    };
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
-    out.extend_from_slice(&FORMAT.to_le_bytes());
+    out.extend_from_slice(&format.to_le_bytes());
     for count in counts {
         out.extend_from_slice(&count.to_le_bytes());
     }
@@ -229,6 +289,12 @@ fn encode_head(counts: [u32; 8], fixed: &[u8], domain: &[u8], blobs: [&[u8]; 6])
     for blob in blobs {
         out.extend_from_slice(&(blob.len() as u64).to_le_bytes());
         out.extend_from_slice(blob);
+    }
+    if format == COMMITMENT_FORMAT {
+        out.extend_from_slice(&(commitment_points.len() as u32).to_le_bytes());
+        for &count in commitment_points {
+            out.extend_from_slice(&count.to_le_bytes());
+        }
     }
     out
 }
@@ -251,6 +317,7 @@ impl<'a> Artifact<'a> {
                 &[],
                 &[],
             ],
+            &self.commitment_points,
         )
     }
 
@@ -271,6 +338,13 @@ impl<'a> Artifact<'a> {
         artifact.k = vector(k, 32)?;
         artifact.z = vector(z, 32)?;
         artifact.b2 = vector(b2, 64)?;
+        let mut commitments = Vec::with_capacity(artifact.commitment_points.len());
+        for &count in &artifact.commitment_points {
+            let basis = vector(count, 32)?;
+            let sigma = vector(count, 32)?;
+            commitments.push((basis, sigma));
+        }
+        artifact.commitments = commitments;
         if at != bytes.len() {
             return Err("a zopro key with trailing bytes");
         }
@@ -284,8 +358,9 @@ impl<'a> Artifact<'a> {
             return Err("not a zopro key");
         }
         let word = |i: usize| u32::from_le_bytes(bytes[16 + 4 * i..20 + 4 * i].try_into().unwrap());
-        let wide = word(0) == FORMAT;
-        if !wide && word(0) != LEGACY_FORMAT {
+        let format = word(0);
+        let wide = format == FORMAT || format == COMMITMENT_FORMAT;
+        if !wide && format != LEGACY_FORMAT {
             return Err("a zopro key of another format version");
         }
         let points = [word(4), word(5), word(6), word(7), word(8)];
@@ -314,11 +389,33 @@ impl<'a> Artifact<'a> {
         let names = std::str::from_utf8(blob()?).map_err(|_| "input names")?;
         let program = blob()?;
         let coefficients = blob()?;
+        let commitment_points = if format == COMMITMENT_FORMAT {
+            let read_u32 = |at: &mut usize| -> Result<u32, &'static str> {
+                let end = at.checked_add(4).ok_or("truncated key")?;
+                let v = u32::from_le_bytes(
+                    bytes.get(*at..end).ok_or("truncated key")?.try_into().unwrap(),
+                );
+                *at = end;
+                Ok(v)
+            };
+            let count = read_u32(&mut at)? as usize;
+            if count.checked_mul(4).is_none_or(|n| n > bytes.len().saturating_sub(at)) {
+                return Err("truncated key");
+            }
+            let mut list = Vec::with_capacity(count);
+            for _ in 0..count {
+                list.push(read_u32(&mut at)?);
+            }
+            list
+        } else {
+            Vec::new()
+        };
         let artifact = Self {
             public: word(1),
             secret: word(2),
             constraints: word(3),
             points,
+            commitment_points,
             fixed,
             domain,
             name,
@@ -332,6 +429,7 @@ impl<'a> Artifact<'a> {
             k: &[],
             z: &[],
             b2: &[],
+            commitments: Vec::new(),
         };
         Ok((artifact, at))
     }
@@ -347,6 +445,11 @@ impl<'a> Artifact<'a> {
         Points::Compressed([self.a, self.b, self.k, self.z, self.b2])
     }
 
+    /// The key's compressed BSB22 commitment vectors.
+    pub fn commitment_points(&self) -> CommitmentPoints<'_> {
+        CommitmentPoints::Compressed(&self.commitments)
+    }
+
     /// The vectors decompressed into the kernel's encoding: a, b, k, z, b2.
     /// Seconds for a wide key on a phone; a host may cache them.
     pub fn vectors(&self) -> Result<[Vec<u8>; 5], &'static str> {
@@ -359,6 +462,17 @@ impl<'a> Artifact<'a> {
         ])
     }
 
+    /// The BSB22 commitment `(basis, sigma)` vectors decompressed into the
+    /// kernel's encoding.
+    pub fn commitment_vectors(&self) -> Result<Vec<CommitmentVectors>, &'static str> {
+        self.commitments
+            .iter()
+            .map(|&(basis, sigma)| {
+                Ok((kernel_points(basis, false)?, kernel_points(sigma, false)?))
+            })
+            .collect()
+    }
+
     /// Where the vectors lie in the key file `bytes` this parsed: each
     /// one's byte offset and length, a, b, k, z, b2. A host that splits the
     /// decompression across workers gives each a run of whole points
@@ -369,9 +483,9 @@ impl<'a> Artifact<'a> {
     }
 
     /// Writes the points decompressed into the kernel's encoding, a, b, k,
-    /// z, b2, one vector at a time: a host's image of the key without the
-    /// key loaded (little-endian devices, where the points' memory is that
-    /// encoding).
+    /// z, b2, and then each commitment's basis and sigma, one vector at a
+    /// time: a host's image of the key without the key loaded
+    /// (little-endian devices, where the points' memory is that encoding).
     pub fn write_points(&self, out: &mut impl std::io::Write) -> std::io::Result<()> {
         fn bytes<T>(points: &[T]) -> &[u8] {
             // SAFETY: plain points, read as their bytes.
@@ -385,7 +499,12 @@ impl<'a> Artifact<'a> {
         for vector in [self.a, self.b, self.k, self.z] {
             out.write_all(bytes(&decompress::g1_affine(vector).map_err(std::io::Error::other)?))?;
         }
-        out.write_all(bytes(&decompress::g2_affine(self.b2).map_err(std::io::Error::other)?))
+        out.write_all(bytes(&decompress::g2_affine(self.b2).map_err(std::io::Error::other)?))?;
+        for &(basis, sigma) in &self.commitments {
+            out.write_all(bytes(&decompress::g1_affine(basis).map_err(std::io::Error::other)?))?;
+            out.write_all(bytes(&decompress::g1_affine(sigma).map_err(std::io::Error::other)?))?;
+        }
+        Ok(())
     }
 
     /// The kernel's solver image of the key's program (`Key::solver_image`),
@@ -393,7 +512,18 @@ impl<'a> Artifact<'a> {
     pub fn solver_image(&self) -> Result<Vec<u8>, String> {
         let plan = crate::solver::Plan::from_deflated(self.program, &inflate(self.coefficients)?)?;
         let [a, b, k, z, _] = self.points;
-        if !plan.matches(a as usize, b as usize, k as usize, z as usize + 1) {
+        let commitment_lens: Vec<usize> = self
+            .commitment_points
+            .iter()
+            .map(|&n| n as usize)
+            .collect();
+        if !plan.matches(
+            a as usize,
+            b as usize,
+            k as usize,
+            z as usize + 1,
+            &commitment_lens,
+        ) {
             return Err("the key's program does not match its points".into());
         }
         Ok(plan.image())
@@ -404,22 +534,43 @@ impl<'a> Artifact<'a> {
     pub fn write_solver_image(&self, out: &mut impl std::io::Write) -> Result<(), String> {
         let plan = crate::solver::Plan::from_deflated(self.program, &inflate(self.coefficients)?)?;
         let [a, b, k, z, _] = self.points;
-        if !plan.matches(a as usize, b as usize, k as usize, z as usize + 1) {
+        let commitment_lens: Vec<usize> = self
+            .commitment_points
+            .iter()
+            .map(|&n| n as usize)
+            .collect();
+        if !plan.matches(
+            a as usize,
+            b as usize,
+            k as usize,
+            z as usize + 1,
+            &commitment_lens,
+        ) {
             return Err("the key's program does not match its points".into());
         }
         write_plan(&plan, out)
     }
 
     /// The kernel's key from `points` (`points()`, or a host's cache of
-    /// them decompressed), its solver from the program, or from
-    /// `solver_image` when a host cached the kernel's own
-    /// (`Key::solver_image`) and the kernel still reads it.
+    /// them decompressed), using the artifact's compressed commitment vectors
+    /// when any are present.
     pub fn key(&self, points: Points, solver_image: Option<&[u8]>) -> Result<Key, String> {
+        self.key_with_commitments(points, self.commitment_points(), solver_image)
+    }
+
+    /// `key` with explicit commitment points (decompressed or mapped from a
+    /// raw key image).
+    pub fn key_with_commitments(
+        &self,
+        points: Points,
+        commitments: CommitmentPoints,
+        solver_image: Option<&[u8]>,
+    ) -> Result<Key, String> {
         let owner = match &points {
             Points::Mapped(owner, _) => Some((*owner).clone()),
             _ => None,
         };
-        let mut key = Key::build(points, self.domain)?;
+        let mut key = Key::build_with_commitments(points, commitments, self.domain)?;
         if let Some(image) = solver_image {
             if key.set_solver_image_with_owner(image, owner.as_ref()) {
                 return Ok(key);

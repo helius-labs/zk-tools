@@ -19,11 +19,13 @@ pub mod time {
 pub use wasm_bindgen_rayon::init_thread_pool;
 pub mod alloc;
 pub mod artifact;
+pub(crate) mod bsb22;
 mod decompress;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod dump;
 pub mod fft;
 pub mod groth16;
+mod hints;
 #[cfg(all(not(target_arch = "wasm32"), target_endian = "little"))]
 mod lagrange;
 mod msm;
@@ -235,9 +237,21 @@ fn output_fq(out: &mut Vec<u8>, v: Fq) {
     }
 }
 fn output_g1(out: &mut Vec<u8>, p: G1Projective) {
-    let p = p.to_affine();
+    output_g1_affine(out, p.to_affine());
+}
+fn output_g1_affine(out: &mut Vec<u8>, p: G1Affine) {
     output_fq(out, p.x);
     output_fq(out, p.y);
+}
+fn append_commitments(out: &mut Vec<u8>, commitments: &[G1Affine], commitment_pok: G1Affine) {
+    if commitments.is_empty() {
+        return;
+    }
+    out.reserve(64 * (commitments.len() + 1));
+    for &c in commitments {
+        output_g1_affine(out, c);
+    }
+    output_g1_affine(out, commitment_pok);
 }
 fn output_g2(out: &mut Vec<u8>, p: G2Projective) {
     let p = p.to_affine();
@@ -1023,6 +1037,70 @@ impl Points<'_> {
     }
 }
 
+/// One BSB22 Pedersen commitment key's `(basis, sigma)` point stores.
+pub(crate) struct CommitmentKey {
+    pub(crate) basis: Store<G1Affine>,
+    pub(crate) sigma: Store<G1Affine>,
+}
+
+/// A byte range `(offset, len)` inside a mapped key image.
+pub type ByteRange = (usize, usize);
+
+/// The BSB22 Pedersen commitment point vectors (`(basis, sigma)` pairs), in
+/// the same encodings as `Points`.
+#[derive(Clone, Copy)]
+pub enum CommitmentPoints<'a> {
+    Kernel(&'a [(&'a [u8], &'a [u8])]),
+    Compressed(&'a [(&'a [u8], &'a [u8])]),
+    Mapped(&'a Image, &'a [(ByteRange, ByteRange)]),
+}
+
+impl CommitmentPoints<'_> {
+    pub(crate) fn load(&self) -> Result<Vec<CommitmentKey>, &'static str> {
+        match *self {
+            Self::Kernel(pairs) => {
+                let mut out = Vec::with_capacity(pairs.len());
+                for &(basis, sigma) in pairs {
+                    if !basis.len().is_multiple_of(64) || basis.len() != sigma.len() {
+                        return Err("invalid commitment basis");
+                    }
+                    out.push(CommitmentKey {
+                        basis: Store::Owned(g1s(basis)),
+                        sigma: Store::Owned(g1s(sigma)),
+                    });
+                }
+                Ok(out)
+            }
+            Self::Compressed(pairs) => {
+                let mut out = Vec::with_capacity(pairs.len());
+                for &(basis, sigma) in pairs {
+                    if !basis.len().is_multiple_of(32) || basis.len() != sigma.len() {
+                        return Err("invalid commitment basis");
+                    }
+                    out.push(CommitmentKey {
+                        basis: Store::Owned(decompress::g1_affine(basis)?),
+                        sigma: Store::Owned(decompress::g1_affine(sigma)?),
+                    });
+                }
+                Ok(out)
+            }
+            Self::Mapped(image, pairs) => {
+                let mut out = Vec::with_capacity(pairs.len());
+                for &(basis, sigma) in pairs {
+                    if basis.1 != sigma.1 {
+                        return Err("invalid commitment basis");
+                    }
+                    out.push(CommitmentKey {
+                        basis: Store::mapped(image, basis.0, basis.1)?,
+                        sigma: Store::mapped(image, sigma.0, sigma.1)?,
+                    });
+                }
+                Ok(out)
+            }
+        }
+    }
+}
+
 /// A caller-owned Rayon pool for canonical witness and FFT preparation.
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 #[doc(hidden)]
@@ -1140,7 +1218,7 @@ pub struct Key {
     /// The FFT domain's size.
     domain: usize,
     plan: fft::Plan,
-    commitments: Vec<(Vec<G1Affine>, Vec<G1Affine>)>,
+    commitments: Vec<CommitmentKey>,
     solver: Option<solver::Plan>,
     // A replacement query needs its original C metadata even if solving is
     // disabled. Move the existing plan here on invalidation, never clone it.
@@ -1167,7 +1245,10 @@ impl Key {
         if !basis.len().is_multiple_of(64) || basis.len() != sigma.len() {
             return Err(JsError::new("invalid commitment basis"));
         }
-        self.commitments.push((g1s(basis), g1s(sigma)));
+        self.commitments.push(CommitmentKey {
+            basis: Store::Owned(g1s(basis)),
+            sigma: Store::Owned(g1s(sigma)),
+        });
         self.invalidate_solver();
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -1249,7 +1330,7 @@ impl Key {
             clock = crate::time::Instant::now();
         };
         let solution = plan
-            .solve_in(&frs(witness), self.domain)
+            .solve_in(&frs(witness), self.domain, &self.commitments)
             .map_err(|e| JsError::new(&e.to_string()))?;
         let sa: Vec<_> = plan
             .a_indices
@@ -1261,7 +1342,8 @@ impl Key {
             .iter()
             .map(|&i| solution.w[i as usize])
             .collect();
-        let sk: Vec<Fr> = solution.w[plan.n_public..].to_vec();
+        let sk: Vec<Fr> = plan.k_scalars(&solution.w);
+        let (commitments, commitment_pok) = (solution.commitments, solution.commitment_pok);
         let cut = if gpu.b2.is_some() { gpu.b2_cut } else { 0 };
         stage("cpu solve");
         let (a, b, c) = (solution.a, solution.b, solution.c);
@@ -1411,6 +1493,7 @@ impl Key {
                 output_g1(&mut out, p)
             }
             output_g2(&mut out, bs2);
+            append_commitments(&mut out, &commitments, commitment_pok);
             Ok(js_sys::Uint8Array::from(out.as_slice()).into())
         }))
     }
@@ -1424,7 +1507,7 @@ impl Key {
             .commitments
             .get(index)
             .ok_or_else(|| JsError::new("unknown commitment key"))?;
-        let basis = if knowledge { &key.1 } else { &key.0 };
+        let basis = if knowledge { &key.sigma } else { &key.basis };
         if values.len() != basis.len() * 32 {
             return Err(JsError::new("commitment witness length mismatch"));
         }
@@ -1479,21 +1562,20 @@ impl Key {
         {
             self.equal_witness = None;
         }
-        if !self.commitments.is_empty() {
-            return false;
-        }
         let parsed = solver::Plan::from_image_with_owner(image, owner);
         trace("solver-image", started);
         #[cfg(feature = "trace")]
         if let Ok(plan) = &parsed {
             log::info!("ZOPRO_TRACE solver-plan-size {}", plan.footprint());
         }
+        let commitment_lens: Vec<usize> = self.commitments.iter().map(|c| c.basis.len()).collect();
         if let Ok(mut plan) = parsed {
             if plan.matches(
                 self.lengths[0],
                 self.lengths[1],
                 self.lengths[2],
                 self.domain,
+                &commitment_lens,
             ) {
                 if !self.basis_plan_matches(&plan) {
                     return false;
@@ -1638,7 +1720,10 @@ impl Key {
         #[cfg(all(not(target_arch = "wasm32"), target_endian = "little"))]
         if let Some(queries) = &mut self.lagrange {
             queries.folded = None;
-            if std::env::var("ZOPRO_CPU_LAGRANGE_FOLD").is_ok_and(|v| v == "1") {
+            if self.commitments.is_empty()
+                && plan.k_indices.is_none()
+                && std::env::var("ZOPRO_CPU_LAGRANGE_FOLD").is_ok_and(|v| v == "1")
+            {
                 queries.fold(plan, &self.k);
             }
         }
@@ -1702,15 +1787,14 @@ impl Key {
         {
             self.equal_witness = None;
         }
-        if !self.commitments.is_empty() {
-            return false;
-        }
         let Ok(mut plan) = parsed else { return false };
+        let commitment_lens: Vec<usize> = self.commitments.iter().map(|c| c.basis.len()).collect();
         if !plan.matches(
             self.lengths[0],
             self.lengths[1],
             self.lengths[2],
             self.domain,
+            &commitment_lens,
         ) {
             return false;
         }
@@ -1721,6 +1805,16 @@ impl Key {
         self.prepare_plan(&mut plan);
         self.solver = Some(plan);
         true
+    }
+    /// `build` with BSB22 Pedersen commitment keys.
+    pub fn build_with_commitments(
+        points: Points,
+        commitments: CommitmentPoints,
+        domain_params: &[u8],
+    ) -> Result<Key, &'static str> {
+        let mut key = Self::build(points, domain_params)?;
+        key.commitments = commitments.load()?;
+        Ok(key)
     }
     /// `new` for hosts outside JavaScript, from either encoding of the
     /// points, with a plain error.
@@ -1993,7 +2087,7 @@ impl Key {
     pub fn msm_scalars(&self, witness: &[u8]) -> Result<[Vec<Fr>; 3], String> {
         let plan = self.solver.as_ref().ok_or("no prepared solver")?;
         let solution = plan
-            .solve_in(&frs(witness), self.domain)
+            .solve_in(&frs(witness), self.domain, &self.commitments)
             .map_err(|e| e.to_string())?;
         Ok([
             plan.a_indices
@@ -2004,7 +2098,7 @@ impl Key {
                 .iter()
                 .map(|&i| solution.w[i as usize])
                 .collect(),
-            solution.w[plan.n_public..].to_vec(),
+            plan.k_scalars(&solution.w),
         ])
     }
     /// Retain the evaluated basis for CPU fallback on a key loaded directly
@@ -2935,13 +3029,19 @@ impl Key {
         #[cfg(feature = "trace")]
         log::info!("ZOPRO_TRACE cpu-small-paired-quotient-schedule");
 
-        let private = &witness[plan.n_public..];
         let gather = |indices: &[u32]| -> Vec<Fr> {
             indices
                 .par_iter()
                 .with_min_len(2048)
                 .map(|&i| witness[i as usize])
                 .collect()
+        };
+        let gathered_k;
+        let private: &[Fr] = if let Some(indices) = &plan.k_indices {
+            gathered_k = gather(indices);
+            &gathered_k
+        } else {
+            &witness[plan.n_public..]
         };
         // K preparation can share the B2 pool while the G1 pool computes
         // the quotient and gathers A. Send K as soon as it is ready.
@@ -3396,6 +3496,7 @@ impl Key {
             not(no_ifma)
         ))]
         if self.solver.is_some()
+            && self.commitments.is_empty()
             && self.canonical_wires
             && !self.has_gpu()
             && affine_msm()
@@ -3460,7 +3561,13 @@ impl Key {
             feature = "ifma8",
             not(no_ifma)
         ))]
-        if self.canonical_wires && !self.has_gpu() && affine_msm() && self.equal_witness.is_none() {
+        if self.canonical_wires
+            && self.commitments.is_empty()
+            && plan.k_indices.is_none()
+            && !self.has_gpu()
+            && affine_msm()
+            && self.equal_witness.is_none()
+        {
             if let Some(queries) = &self.lagrange {
                 if let Some(folded) = &queries.folded {
                     return self.solve_canonical_wires(
@@ -3506,9 +3613,16 @@ impl Key {
         } else {
             None
         };
-        let solve_host = || plan.solve_with_pool(
-            &witness, self.domain, slots, wants_c, instruction_pool,
-        );
+        let solve_host = || {
+            plan.solve_with_pool(
+                &witness,
+                self.domain,
+                slots,
+                wants_c,
+                instruction_pool,
+                &self.commitments,
+            )
+        };
         #[cfg(gpu)]
         let solution = match direct.as_mut() {
             Some(q) => {
@@ -3518,7 +3632,14 @@ impl Key {
                 // The previous proof waited for its queued quotient before unlocking.
                 unsafe {
                     q.write_rows(|rows| {
-                        plan.solve_with_metal_rows(&witness, self.domain, slots, wants_c, rows)
+                        plan.solve_with_metal_rows(
+                            &witness,
+                            self.domain,
+                            slots,
+                            wants_c,
+                            rows,
+                            &self.commitments,
+                        )
                     })?
                 }
             }
@@ -3526,7 +3647,14 @@ impl Key {
         };
         #[cfg(not(gpu))]
         let solution = solve_host()?;
-        let solver::Solution { mut w, a, b, c } = solution;
+        let solver::Solution {
+            mut w,
+            a,
+            b,
+            c,
+            commitments,
+            commitment_pok,
+        } = solution;
         drop(witness);
         if let Some(scope) = &_reclaim {
             scope.release_unused(&mut w);
@@ -3559,7 +3687,9 @@ impl Key {
                     _ => APPLE_SMALL_PAIRED_G1_WORKERS,
                 };
                 if let Some(pools) = apple_msm_pool(g1).zip(apple_msm_pool(18 - g1)) {
-                    return Ok(self.apple_small_paired_cpu_parts(plan, &w, (a, b, c), pools));
+                    let mut out = self.apple_small_paired_cpu_parts(plan, &w, (a, b, c), pools);
+                    append_commitments(&mut out, &commitments, commitment_pok);
+                    return Ok(out);
                 }
             }
         }
@@ -3576,7 +3706,7 @@ impl Key {
         let offsets = self
             .wire_offsets
             .as_deref()
-            .filter(|_| omit_b && !self.canonical_wires);
+            .filter(|_| omit_b && !self.canonical_wires && self.commitments.is_empty());
         #[cfg(all(
             zopro_resource_schedule,
             feature = "ifma8",
@@ -3595,27 +3725,45 @@ impl Key {
             || plan.b_indices.par_iter().map(|&i| w[i as usize]).collect(),
         );
         trace("extract-scalars", started);
-        let (public, private) = w.split_at_mut(plan.n_public);
-        #[cfg(all(
-            zopro_resource_schedule,
-            feature = "ifma8",
-            target_arch = "x86_64",
-            target_os = "linux",
-            target_feature = "avx512ifma",
-            target_feature = "avx512vl",
-            target_feature = "avx512dq",
-            not(no_ifma)
-        ))]
-        if let Some(offsets) = offsets {
-            // The folded public term still needs the original public values.
-            offsets.restore_public(public);
-        }
+        let mut gathered_k;
+        let (public, private): (&[Fr], &mut [Fr]) = if plan.k_indices.is_some() {
+            gathered_k = plan.k_scalars(&w);
+            (&w[..plan.n_public], &mut gathered_k)
+        } else {
+            let (public, private) = w.split_at_mut(plan.n_public);
+            #[cfg(all(
+                zopro_resource_schedule,
+                feature = "ifma8",
+                target_arch = "x86_64",
+                target_os = "linux",
+                target_feature = "avx512ifma",
+                target_feature = "avx512vl",
+                target_feature = "avx512dq",
+                not(no_ifma)
+            ))]
+            if let Some(offsets) = offsets {
+                // The folded public term still needs the original public values.
+                offsets.restore_public(public);
+            }
+            (public, private)
+        };
         let c = (!derive_c).then_some(c);
-        Ok(self.compute_parts(
-            &mut sa, &mut sb, private, a, b, c, Some(public), omit_b,
-            #[cfg(gpu)] direct,
-            #[cfg(gpu)] folded_c,
-        )?)
+        let mut out = self.compute_parts(
+            &mut sa,
+            &mut sb,
+            private,
+            a,
+            b,
+            c,
+            Some(public),
+            omit_b,
+            #[cfg(gpu)]
+            direct,
+            #[cfg(gpu)]
+            folded_c,
+        )?;
+        append_commitments(&mut out, &commitments, commitment_pok);
+        Ok(out)
     }
 }
 
@@ -3791,7 +3939,7 @@ impl Key {
         ))]
         let offsets = self.wire_offsets.as_ref().filter(|_| omit_b);
         let prepare = || -> Result<_, SolveError> {
-            let solver::Solution { mut w, a, b, c } =
+            let solver::Solution { mut w, a, b, c, .. } =
                 plan.solve_in_with_slots(witness, self.domain, &folded.slots, materialize_c)?;
             if let Some(scope) = reclaim {
                 scope.release_unused(&mut w);
@@ -4281,7 +4429,7 @@ impl Key {
         queries.euler = euler;
         let folded = queries.folded.as_ref().unwrap();
         let mut plan = solver::Plan::from_image_with_owner(solver_image, Some(image))?;
-        if !plan.matches(key.lengths[0], key.lengths[1], key.lengths[2], key.domain)
+        if !plan.matches(key.lengths[0], key.lengths[1], key.lengths[2], key.domain, &[])
             || product.1 / 64 != key.domain
             || folded.private.len() != key.lengths[2] + folded.slots.len()
             || public.1 / 64 != plan.n_public

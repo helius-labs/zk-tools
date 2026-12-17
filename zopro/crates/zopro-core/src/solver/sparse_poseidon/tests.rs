@@ -83,9 +83,13 @@ fn fixture(t: usize, n: usize, forms: &[Vec<(usize, Fr)>], reverse: bool) -> Pla
         n_public: inputs,
         a_indices: Vec::new(),
         b_indices: Vec::new(),
+        k_indices: None,
+        commitments: Vec::new(),
+        tables: Vec::new(),
         coefficients,
         inverses: super::super::Inverses::default(),
         terms: Vec::new(),
+        hint_inputs: Vec::new(),
         sums: super::super::super::Store::Owned(sums),
         n_slots: n,
         n_constraints: 3 * n,
@@ -137,13 +141,14 @@ fn execute(
         } else {
             core::ptr::null_mut()
         },
+        commitments: core::ptr::null_mut(),
     };
     let result = if let Some(task) = task {
-        unsafe { p.run_poseidon_task(task, v) }
+        unsafe { p.run_poseidon_task(task, v, &[]) }
     } else {
         let mut result = Ok(());
         for op in &p.ops {
-            if let Err(e) = unsafe { p.run(op, v) } {
+            if let Err(e) = unsafe { p.run(op, v, &[]) } {
                 result = Err(e);
                 break;
             }

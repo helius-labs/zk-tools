@@ -4,12 +4,13 @@
 //! counts, the constraint count and the verifying key's length (u32s,
 //! little endian), the fixed points and the FFT domain in the kernel's
 //! encoding, and gnark's raw verifying key; `a`, `b`, `k`, `z` and `b2` are
-//! the vectors in the kernel's encoding; `program` and `coefficients` the
+//! the vectors in the kernel's encoding; `commitment-<i>-{basis,sigma}` are
+//! the optional BSB22 commitment vectors; `program` and `coefficients` the
 //! solver's; `public-names` and `secret-names` one name per line; and
 //! `metadata`, when there is one, the application's.
 use std::{fs, io, path::Path};
 
-use crate::{artifact::Parts, groth16::FixedPoints};
+use crate::{artifact::Parts, groth16::FixedPoints, verify::VerifyingKey};
 
 const MAGIC: &[u8; 16] = b"zopro-dump\0\0\0\0\0\0";
 
@@ -59,6 +60,7 @@ impl Head {
 pub struct Dump {
     pub head: Head,
     pub vectors: [Vec<u8>; 5],
+    pub commitments: Vec<(Vec<u8>, Vec<u8>)>,
     pub program: Vec<u8>,
     pub coefficients: Vec<u8>,
     pub public_names: Vec<String>,
@@ -80,9 +82,20 @@ impl Dump {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(e) => return Err(e),
         };
+        let head = Head::read(dir)?;
+        let vk = VerifyingKey::decode_raw(&head.verifying_key)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let mut commitments = Vec::with_capacity(vk.commitments());
+        for i in 0..vk.commitments() {
+            commitments.push((
+                read(&format!("commitment-{i}-basis"))?,
+                read(&format!("commitment-{i}-sigma"))?,
+            ));
+        }
         Ok(Self {
-            head: Head::read(dir)?,
+            head,
             vectors: [read("a")?, read("b")?, read("k")?, read("z")?, read("b2")?],
+            commitments,
             program: read("program")?,
             coefficients: read("coefficients")?,
             public_names: lines("public-names")?,
@@ -91,8 +104,21 @@ impl Dump {
         })
     }
 
-    /// The parts of a key named `name`.
-    pub fn parts<'a>(&'a self, name: &'a str) -> Parts<'a> {
+    /// Borrowed commitment `(basis, sigma)` pairs for `Parts`.
+    pub fn commitment_slices(&self) -> Vec<(&[u8], &[u8])> {
+        self.commitments
+            .iter()
+            .map(|(basis, sigma)| (basis.as_slice(), sigma.as_slice()))
+            .collect()
+    }
+
+    /// The parts of a key named `name`, borrowing `commitments` (obtainable
+    /// from `commitment_slices()`).
+    pub fn parts_with<'a>(
+        &'a self,
+        name: &'a str,
+        commitments: &'a [(&'a [u8], &'a [u8])],
+    ) -> Parts<'a> {
         let [a, b, k, z, b2] = &self.vectors;
         Parts {
             name,
@@ -110,8 +136,25 @@ impl Dump {
             k,
             z,
             b2,
+            commitments,
             program: &self.program,
             coefficients: &self.coefficients,
         }
+    }
+
+    /// Packs a key named `name` directly from this dump (handling optional
+    /// BSB22 commitment vectors).
+    pub fn pack(&self, name: &str) -> Result<Vec<u8>, String> {
+        let commitments = self.commitment_slices();
+        crate::artifact::pack(&self.parts_with(name, &commitments))
+    }
+
+    /// The parts of a non-commitment key named `name`.
+    pub fn parts<'a>(&'a self, name: &'a str) -> Parts<'a> {
+        assert!(
+            self.commitments.is_empty(),
+            "use Dump::pack or Dump::parts_with for a key with commitments"
+        );
+        self.parts_with(name, &[])
     }
 }

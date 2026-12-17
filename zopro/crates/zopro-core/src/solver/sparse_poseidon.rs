@@ -468,11 +468,16 @@ impl Plan {
         tagged_task(self.ops.len(), task.first().copied())
     }
 
-    pub(super) unsafe fn run_poseidon_task(&self, task: &[u32], v: View) -> Result<(), SolveError> {
+    pub(super) unsafe fn run_poseidon_task(
+        &self,
+        task: &[u32],
+        v: View,
+        commitment_keys: &[CommitmentKey],
+    ) -> Result<(), SolveError> {
         if !self.poseidon_task(task) {
             for &op in task {
                 unsafe {
-                    self.run(&self.ops[op as usize], v)?;
+                    self.run(&self.ops[op as usize], v, commitment_keys)?;
                 }
             }
             return Ok(());
@@ -482,13 +487,13 @@ impl Plan {
             let t = (task[pos] >> 28) as usize;
             if t == 0 {
                 unsafe {
-                    self.run(&self.ops[(task[pos] & INDEX) as usize], v)?;
+                    self.run(&self.ops[(task[pos] & INDEX) as usize], v, commitment_keys)?;
                 }
                 pos += 1;
             } else {
                 let (partial, a) = parameters(t);
                 unsafe {
-                    self.run_poseidon(&task[pos..], t, partial, a, v)?;
+                    self.run_poseidon(&task[pos..], t, partial, a, v, commitment_keys)?;
                 }
                 pos += 3 * (7 * t + partial);
             }
@@ -552,10 +557,11 @@ impl Plan {
         partial: usize,
         a: &[Fr],
         v: View,
+        commitment_keys: &[CommitmentKey],
     ) -> Result<(), SolveError> {
         for &id in &task[..3 * t] {
             unsafe {
-                self.run(&self.ops[(id & INDEX) as usize], v)?;
+                self.run(&self.ops[(id & INDEX) as usize], v, commitment_keys)?;
             }
         }
         let count = 8 * t + partial;

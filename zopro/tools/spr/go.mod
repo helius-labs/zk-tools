@@ -1,10 +1,10 @@
 module zopro/tools/spr
 
-go 1.27.1
+go 1.27.3
 
 require (
 	github.com/consensys/gnark v0.16.4
-	github.com/consensys/gnark-crypto v0.21.1-0.20260913224755-1409fe592052
+	github.com/consensys/gnark-crypto v0.22.0
 	github.com/helius-labs/zolana/prover/server v0.0.0-00010101000000-000000000000
 	zopro/tools/gnark v0.0.0-00010101000000-000000000000
 )

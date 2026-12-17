@@ -19,7 +19,7 @@
 //! ```
 use zopro_bn254::Fr;
 use zopro_core::{
-    Key, Points, SolveError,
+    CommitmentPoints, Key, Points, SolveError,
     artifact::Artifact,
     groth16::PreparedFixedPoints,
     verify::{Proof, VerifyingKey, public_witness},
@@ -244,6 +244,19 @@ impl Prover {
         Self::from_artifact_with(artifact, || artifact.key(points, solver_image))
     }
 
+    /// `from_artifact` with explicit BSB22 commitment points (decompressed or
+    /// mapped from a raw key image).
+    pub fn from_artifact_with_commitments(
+        artifact: &Artifact,
+        points: Points,
+        commitments: CommitmentPoints,
+        solver_image: Option<&[u8]>,
+    ) -> Result<Self, String> {
+        Self::from_artifact_with(artifact, || {
+            artifact.key_with_commitments(points, commitments, solver_image)
+        })
+    }
+
     fn from_artifact_with(
         artifact: &Artifact,
         key: impl FnOnce() -> Result<Key, String>,
@@ -342,6 +355,7 @@ impl Prover {
                             SolveError::Unsatisfied { constraint } => {
                                 Error::Unsatisfied { constraint }
                             }
+                            SolveError::Witness(message) => Error::Witness(message),
                             SolveError::Failed(message) => Error::Prove(message),
                         })?;
                     prove_ms = started.elapsed().as_millis() as u64;
@@ -375,6 +389,7 @@ impl Prover {
                     .map(|proof| self.verifying_key.verify(&proof, public).then_some(proof));
                 let proof = match verified {
                     Ok(Some(proof)) => proof,
+                    Err(Error::Witness(message)) => return Err(Error::Prove(message)),
                     Err(Error::Prove(error)) if self.key.has_gpu() => {
                         self.fall_back(&format!("the GPU failed ({error})"))?;
                         continue;
@@ -399,6 +414,9 @@ impl Prover {
                 // The CPU solves on every path, so no GPU can change this.
                 Err(SolveError::Unsatisfied { constraint }) => {
                     return Err(Error::Unsatisfied { constraint });
+                }
+                Err(SolveError::Witness(message)) => {
+                    return Err(Error::Prove(message));
                 }
                 Err(error) if self.key.has_gpu() => {
                     self.fall_back(&format!("the GPU failed ({error})"))?;
@@ -466,7 +484,7 @@ impl Prover {
         }
         let parts = self.key.solve(&encoded).map_err(|error| match error {
             SolveError::Unsatisfied { constraint } => Error::Unsatisfied { constraint },
-            SolveError::Failed(message) => Error::Prove(message),
+            SolveError::Witness(message) | SolveError::Failed(message) => Error::Prove(message),
         })?;
         let prove_ms = started.elapsed().as_millis() as u64;
         let result = finish(

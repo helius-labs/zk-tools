@@ -210,6 +210,21 @@ pub fn hex_element(s: &str) -> Result<Fr, Error> {
     Ok(value)
 }
 
+/// A fixed-length byte array encoded as hex (`0x` optional), matching Go's
+/// `exactBytes`.
+pub fn exact_bytes<const N: usize>(value: &Value) -> Result<[u8; N], Error> {
+    let s = string(value)?;
+    let hex = s.strip_prefix("0x").unwrap_or(s);
+    if hex.len() != 2 * N || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(Error::Request);
+    }
+    let mut out = [0u8; N];
+    for i in 0..N {
+        out[i] = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).map_err(|_| Error::Request)?;
+    }
+    Ok(out)
+}
+
 /// `value` as a small unsigned integer, when it is one.
 pub fn small(value: &Fr) -> Option<u64> {
     let limbs = value.to_canonical();

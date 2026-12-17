@@ -72,7 +72,8 @@ fn sparse_images_cross_four_gib_without_truncation() {
         file.set_len(aligned + 8 + solver_len).unwrap();
         // SAFETY: the file stays open and is never modified while mapped.
         let map = unsafe { memmap2::Mmap::map(&file) }.unwrap();
-        let (artifact, ranges, solver) = parse(&map).unwrap();
+        let (artifact, ranges, commitment_ranges, solver) = parse(&map).unwrap();
+        assert!(commitment_ranges.is_empty());
         assert!(
             ranges
                 .iter()

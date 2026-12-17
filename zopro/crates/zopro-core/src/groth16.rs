@@ -190,6 +190,23 @@ pub fn assemble(parts: &[u8], fixed: &FixedPoints) -> Vec<u8> {
     assemble_blinded(parts, fixed, crate::random_fr(), crate::random_fr(), None)
 }
 
+fn extra_g1_count(parts: &[u8]) -> usize {
+    assert!(
+        parts.len() >= 384 && (parts.len() - 384).is_multiple_of(64),
+        "invalid kernel proof parts length"
+    );
+    let extra = (parts.len() - 384) / 64;
+    assert!(extra != 1, "commitment without proof of knowledge");
+    extra
+}
+
+fn append_extra_g1(parts: &[u8], out: &mut Vec<u8>) {
+    for point in decode_g1(&parts[384..]) {
+        be(point.x, out);
+        be(point.y, out);
+    }
+}
+
 fn assemble_blinded(
     parts: &[u8],
     fixed: &FixedPoints,
@@ -197,7 +214,7 @@ fn assemble_blinded(
     s: zopro_bn254::Fr,
     windows: Option<&(FixedBase<G1Config>, FixedBase<G2Config>)>,
 ) -> Vec<u8> {
-    assert_eq!(parts.len(), 384, "the kernel's five parts");
+    let extra = extra_g1_count(parts);
     let (a, b, k, z) = (
         decode_g1(&parts[..64])[0],
         decode_g1(&parts[64..128])[0],
@@ -221,13 +238,14 @@ fn assemble_blinded(
     };
     let krs = k.to_projective() + z.to_projective() + variable;
     let (ar, krs, bs) = (ar.to_affine(), krs.to_affine(), bs.to_affine());
-    let mut out = Vec::with_capacity(256);
+    let mut out = Vec::with_capacity(256 + extra * 64);
     for v in [ar.x, ar.y, krs.x, krs.y] {
         be(v, &mut out);
     }
     for v in [bs.x.c1, bs.x.c0, bs.y.c1, bs.y.c0] {
         be(v, &mut out);
     }
+    append_extra_g1(parts, &mut out);
     out
 }
 
@@ -305,6 +323,8 @@ mod tests {
                     ar: ar.to_affine(),
                     krs: krs.to_affine(),
                     bs: bs.to_affine(),
+                    commitments: Vec::new(),
+                    commitment_pok: G1Affine::IDENTITY,
                 };
                 assert_eq!(
                     assemble_blinded(&parts, &fixed, r, s, None),
@@ -339,7 +359,7 @@ impl PreparedFixedPoints {
         !self.0.fixed.delta.is_identity() && !self.0.fixed.delta2.is_identity()
     }
     pub(crate) fn assemble_rerandomized(&self, parts: &[u8]) -> Option<Vec<u8>> {
-        assert_eq!(parts.len(), 384);
+        let _ = extra_g1_count(parts);
         let a0 = decode_g1(&parts[..64])[0].to_projective() + self.0.fixed.alpha;
         if a0.is_identity() {
             return None;
@@ -354,7 +374,7 @@ impl PreparedFixedPoints {
         self.rerandomized_with(parts, u, v)
     }
     fn rerandomized_with(&self, parts: &[u8], u: Fr, v: Fr) -> Option<Vec<u8>> {
-        assert_eq!(parts.len(), 384);
+        let extra = extra_g1_count(parts);
         let inverse = u.inverse()?;
         let a0 = decode_g1(&parts[..64])[0].to_projective() + self.0.fixed.alpha;
         if a0.is_identity() {
@@ -365,10 +385,11 @@ impl PreparedFixedPoints {
         let b0 = decode_g2(&parts[256..384])[0].to_projective() + self.0.fixed.beta2;
         let (a, c, b) = self.windowed_outputs(a0, b0, c0, u, inverse, v);
         let (a, c, b) = (a.to_affine(), c.to_affine(), b.to_affine());
-        let mut out = Vec::with_capacity(256);
+        let mut out = Vec::with_capacity(256 + extra * 64);
         for x in [a.x, a.y, c.x, c.y, b.x.c1, b.x.c0, b.y.c1, b.y.c0] {
             be(x, &mut out);
         }
+        append_extra_g1(parts, &mut out);
         Some(out)
     }
     pub(crate) fn assemble_nonzero(&self, parts: &[u8]) -> Vec<u8> {
