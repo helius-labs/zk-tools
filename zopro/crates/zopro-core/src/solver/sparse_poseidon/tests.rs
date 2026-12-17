@@ -114,7 +114,7 @@ fn execute(
     task: Option<&[u32]>,
     seed: usize,
     materialize: bool,
-) -> (Result<(), String>, Vec<Vec<Fr>>) {
+) -> (Result<(), SolveError>, Vec<Vec<Fr>>) {
     let mut w = vec![Fr::from(0x5a5au64); p.n_wires + p.n_slots];
     w[0] = Fr::ONE;
     let mut random = 0x2545f4914f6cdd1du64.wrapping_mul(seed as u64 + 1);

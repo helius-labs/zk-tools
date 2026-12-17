@@ -44,7 +44,10 @@ fn proves_by_name() {
     assert_eq!(proved.public_witness().len(), 44);
 
     let wrong = prover.witness(&assignment(3, 36)).expect("witness");
-    assert!(matches!(prover.prove(&wrong), Err(Error::Prove(_))));
+    assert!(matches!(
+        prover.prove(&wrong),
+        Err(Error::Unsatisfied { .. })
+    ));
     let mut missing = Assignment::default();
     missing.set("X".into(), Fr::from(3u64));
     assert!(matches!(prover.witness(&missing), Err(Error::Witness(_))));
@@ -125,6 +128,12 @@ fn proves_on_the_cpu_after_the_gpu() {
         assert!(prover.verify(&proved.proof, &[Fr::from(35u64)]), "{on}");
     };
     check(&mut prover, "GPU, image");
+    let wrong = prover.witness(&assignment(3, 36)).expect("witness");
+    assert!(matches!(
+        prover.prove(&wrong),
+        Err(Error::Unsatisfied { .. })
+    ));
+    assert!(prover.has_gpu(), "unsatisfied witness must not drop the GPU");
     prover
         .drop_gpu()
         .expect("the CPU proves with the image's points");

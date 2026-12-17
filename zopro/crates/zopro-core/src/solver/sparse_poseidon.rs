@@ -511,7 +511,7 @@ impl Plan {
         tagged_task(self.ops.len(), task.first().copied())
     }
 
-    pub(super) unsafe fn run_poseidon_task(&self, task: &[u32], v: View) -> Result<(), String> {
+    pub(super) unsafe fn run_poseidon_task(&self, task: &[u32], v: View) -> Result<(), SolveError> {
         if !self.poseidon_task(task) {
             for &op in task {
                 unsafe {
@@ -607,7 +607,7 @@ impl Plan {
         partial: usize,
         a: &[Fr],
         v: View,
-    ) -> Result<(), String> {
+    ) -> Result<(), SolveError> {
         let t = if WIDTH == 0 { t } else { WIDTH };
         let partial = if WIDTH == 3 { 57 } else { partial };
         for &id in &task[..3 * t] {

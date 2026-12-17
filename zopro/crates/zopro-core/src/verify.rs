@@ -88,6 +88,9 @@ pub struct VerifyingKey {
     negative_alpha_beta: Fq12,
     gamma2: G2Prepared,
     delta2: G2Prepared,
+    /// Delta in G2 as the key encodes it: x.c1, x.c0, y.c1, y.c0, each 32
+    /// bytes big-endian (gnark's `RawBytes`).
+    delta2_raw: [u8; 128],
     /// The public inputs' points, the constant one's first.
     k: Vec<G1Affine>,
     /// Fixed-base windows, excluding the constant input.
@@ -125,6 +128,7 @@ impl VerifyingKey {
         let gamma2 = g2(256)?;
         let _delta = g1(384)?;
         let delta2 = g2(448)?;
+        let delta2_raw: [u8; 128] = bytes.get(448..576).ok_or(short)?.try_into().unwrap();
         let count =
             u32::from_be_bytes(bytes.get(576..580).ok_or(short)?.try_into().unwrap()) as usize;
         let mut k = Vec::with_capacity(count);
@@ -153,8 +157,14 @@ impl VerifyingKey {
             negative_alpha_beta: pairing(&-alpha, &beta2),
             gamma2: G2Prepared::new(&gamma2),
             delta2: G2Prepared::new(&delta2),
+            delta2_raw,
             k,
         })
+    }
+
+    /// Delta in G2, as the key encodes it (gnark's `RawBytes`).
+    pub fn delta2_raw(&self) -> &[u8; 128] {
+        &self.delta2_raw
     }
 
     /// The public inputs the key expects, the constant one apart.

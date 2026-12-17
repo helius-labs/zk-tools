@@ -59,6 +59,7 @@ mod preparation;
 mod selftest;
 mod simd;
 mod solver;
+pub use solver::SolveError;
 #[cfg(test)]
 mod testing;
 pub mod verify;
@@ -1298,7 +1299,7 @@ impl Key {
         self.set_solver_image_with_owner(image, None)
     }
     pub fn solve_parts(&self, witness: &[u8]) -> Result<Vec<u8>, JsError> {
-        self.solve(witness).map_err(|error| JsError::new(&error))
+        self.solve(witness).map_err(|error| JsError::new(&error.to_string()))
     }
     /// Proves on the CPU from now on: a host whose GPU failed, or whose GPU
     /// proof did not verify, lets the GPU go. The CPU proves with the
@@ -1354,7 +1355,7 @@ impl Key {
         };
         let solution = plan
             .solve_in(&frs(witness), self.domain)
-            .map_err(|e| JsError::new(&e))?;
+            .map_err(|e| JsError::new(&e.to_string()))?;
         let sa: Vec<_> = plan
             .a_indices
             .iter()
@@ -1517,320 +1518,6 @@ impl Key {
             output_g2(&mut out, bs2);
             Ok(js_sys::Uint8Array::from(out.as_slice()).into())
         }))
-    }
-    /// `solve_parts` for hosts outside JavaScript, with a plain error.
-    pub fn solve(&self, witness: &[u8]) -> Result<Vec<u8>, String> {
-        self.solve_inner(witness, false)
-    }
-    fn solve_inner(&self, witness: &[u8], omit_b: bool) -> Result<Vec<u8>, String> {
-        #[cfg(all(
-            zopro_small_core_entry,
-            zopro_real_kh,
-            target_arch = "x86_64",
-            target_os = "linux",
-            target_feature = "avx512ifma",
-            target_feature = "avx512vl",
-            target_feature = "avx512dq",
-            feature = "ifma8",
-            not(no_ifma)
-        ))]
-        if self.solver.is_some()
-            && self.canonical_wires
-            && !self.has_gpu()
-            && affine_msm()
-            && self.equal_witness.is_none()
-            && rayon::current_thread_index().is_none()
-            && crate::simd::cpu_option("ZOPRO_CPU_SMALL_CORE_ENTRY")
-            && self.lagrange.as_ref().is_some_and(|q| {
-                q.folded.as_ref().is_some_and(|f| {
-                    msm_affine::fused_kh::eligible(
-                        omit_b,
-                        q.product_scale,
-                        f.private.len(),
-                        self.plan.size(),
-                    )
-                })
-            })
-        {
-            // Reuse the existing worker pool; create the proof scope only once,
-            // in the recursive worker call. Larger query paths retain their entry.
-            if std::env::var_os("ZOPRO_SMALL_CORE_ENTRY_TRACE").is_some() {
-                eprintln!("SMALL_CORE_ENTRY entered");
-            }
-            return rayon::join(
-                || {
-                    assert!(rayon::current_thread_index().is_some());
-                    self.solve_inner(witness, omit_b)
-                },
-                || (),
-            )
-            .0;
-        }
-        let _reclaim = (!self.has_gpu()).then(|| alloc::ProofScope::enter(self.proof_workspace));
-        let plan = self.solver.as_ref().ok_or("no prepared solver")?;
-        if !witness.len().is_multiple_of(32) {
-            return Err("invalid witness encoding".into());
-        }
-        let started = crate::time::Instant::now();
-        let slots: &[usize] = &[];
-        #[cfg(all(not(target_arch = "wasm32"), target_endian = "little"))]
-        let slots = self
-            .lagrange
-            .as_ref()
-            .and_then(|q| q.folded.as_ref())
-            .map_or(slots, |folded| &folded.slots);
-        #[cfg(gpu)]
-        let folded_c = self.lagrange.as_ref()
-            .and_then(|queries| queries.folded.as_ref())
-            .filter(|_| self.metal_euler_rows.is_some() && self.gpu_quotient && self.has_gpu());
-        #[cfg(gpu)]
-        let slots = folded_c.map_or(slots, |folded| folded.slots.as_slice());
-        let materialize_c = true;
-        #[cfg(all(not(target_arch = "wasm32"), target_endian = "little"))]
-        let materialize_c = materialize_c
-            && !(self.lagrange.as_ref().is_some_and(|q| q.folded.is_some())
-                && crate::simd::cpu_option("ZOPRO_CPU_FOLD_SKIP_C"));
-        #[cfg(all(
-            target_arch = "x86_64",
-            target_os = "linux",
-            target_feature = "avx512ifma",
-            target_feature = "avx512vl",
-            target_feature = "avx512dq",
-            feature = "ifma8",
-            not(no_ifma)
-        ))]
-        if self.canonical_wires && !self.has_gpu() && affine_msm() && self.equal_witness.is_none() {
-            if let Some(queries) = &self.lagrange {
-                if let Some(folded) = &queries.folded {
-                    return self.solve_canonical_wires(
-                        plan,
-                        &frs(witness),
-                        materialize_c,
-                        queries,
-                        folded,
-                        omit_b,
-                        _reclaim.as_ref(),
-                    );
-                }
-            }
-        }
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let instruction_pool = if self.has_gpu() {
-            None
-        } else {
-            select_solver_pool(
-                self.solver_pool.as_deref(),
-                self.frontend_pool.as_deref(),
-                || std::env::var_os("ZOPRO_CPU_SOLVER_FRONTEND").is_some_and(|value| value == "1"),
-            )
-        };
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        let instruction_pool = None;
-        #[cfg(gpu)]
-        let derive_c = folded_c.is_none()
-            && self.gpu_quotient
-            && self.gpu.as_ref().is_some_and(|gpu| gpu.derive_c);
-        #[cfg(not(gpu))]
-        let derive_c = false;
-        let witness = frs(witness);
-        #[cfg(gpu)]
-        let wants_c = materialize_c && folded_c.is_none() && !derive_c;
-        #[cfg(not(gpu))]
-        let wants_c = materialize_c && !derive_c;
-        #[cfg(all(gpu_wgpu, target_os = "android"))]
-        let wants_c = wants_c && !(self.basis_only && self.has_gpu());
-        #[cfg(all(gpu_wgpu, target_os = "android"))]
-        if !wants_c && std::env::var("ZOPRO_ANDROID_EULER_RECYCLE_ROWS").as_deref() == Ok("1") {
-            if let Some(gpu) = self.android_euler_cpu_witness_gpu(omit_b) {
-                if let Ok(mut storage) = gpu.euler_solver_storage.try_lock() {
-                    let reused = storage.is_some();
-                    let mut workspace = storage.take().unwrap_or_else(|| {
-                        let row = || zero_frs(plan.n_constraints, plan.n_constraints);
-                        let (a, b) = rayon::join(row, row);
-                        AndroidEulerSolverStorage { rows: [a, b], wires: None }
-                    });
-                    let recycle_wires = std::env::var("ZOPRO_ANDROID_EULER_RECYCLE_WIRES").as_deref() == Ok("1");
-                    let wires = workspace.wires.take().filter(|_| recycle_wires);
-                    let wires_reused = wires.is_some();
-                    let solver::Solution { mut w, .. } = plan.solve_with_clean_euler_rows(
-                        &witness, self.domain, slots, &mut workspace.rows, wires,
-                    )?;
-                    trace("solve", started);
-                    #[cfg(feature = "trace")]
-                    log::info!("ZOPRO_TRACE vulkan-solver recycled evaluation rows reused={reused} wires={wires_reused}");
-                    let scalars = if recycle_wires {
-                        AndroidWitnessScalars::RecycledWires(plan, &mut w)
-                    } else {
-                        AndroidWitnessScalars::Wires(plan, &mut w)
-                    };
-                    let proof = self.android_euler_cpu_witness(
-                        gpu, AndroidEulerRows::Recycled(&mut workspace.rows), scalars, omit_b,
-                    )?;
-                    if recycle_wires {
-                        workspace.wires = Some(w);
-                    }
-                    *storage = Some(workspace);
-                    return Ok(proof);
-                }
-            }
-        }
-        #[cfg(all(gpu_wgpu, target_os = "android"))]
-        if !wants_c && std::env::var("ZOPRO_ANDROID_EULER_DIRECT_ROWS").as_deref() == Ok("1") {
-            if let Some(gpu) = self.android_euler_cpu_witness_gpu(omit_b) {
-                // Hold both workspaces in the same order as the ordinary
-                // quotient path until all GPU and CPU readers are done.
-                let mut z = gpu.z.lock().unwrap();
-                let mut quotient = gpu.quotient.lock().unwrap();
-                if quotient.has_mapped_euler_input() {
-                    // SAFETY: the mapping owns the two disjoint output rows.
-                    // All solver workers join before the callback returns.
-                    let solver::Solution { mut w, .. } = unsafe {
-                        quotient.write_euler_input(|rows, n| {
-                            plan.solve_with_vulkan_rows(&witness, self.domain, slots, rows, n)
-                        })?
-                    };
-                    trace("solve", started);
-                    #[cfg(feature = "trace")]
-                    log::info!("ZOPRO_TRACE vulkan-solver direct evaluation rows");
-                    return self.android_euler_cpu_witness(
-                        gpu,
-                        AndroidEulerRows::Device {
-                            z: &mut z,
-                            quotient: &mut quotient,
-                            rows: plan.n_constraints,
-                        },
-                        AndroidWitnessScalars::Wires(plan, &mut w),
-                        omit_b,
-                    );
-                }
-            }
-        }
-        #[cfg(gpu)]
-        let mut direct = if omit_b && materialize_c && self.gpu_quotient
-            && can_prepare_large_iphone_schedule(self.domain)
-        {
-            self.gpu.as_ref().map(|gpu| gpu.quotient.lock().unwrap())
-        } else {
-            None
-        };
-        let solve_host = || plan.solve_with_pool(
-            &witness, self.domain, slots, wants_c, instruction_pool,
-        );
-        #[cfg(gpu)]
-        let solution = match direct.as_mut() {
-            Some(q) => {
-                #[cfg(feature = "trace")]
-                log::info!("ZOPRO_TRACE metal-quotient-direct-rows");
-                // SAFETY: this lock exclusively owns the shared evaluation buffer.
-                // The previous proof waited for its queued quotient before unlocking.
-                unsafe {
-                    q.write_rows(|rows| {
-                        plan.solve_with_metal_rows(&witness, self.domain, slots, wants_c, rows)
-                    })?
-                }
-            }
-            None => solve_host()?,
-        };
-        #[cfg(not(gpu))]
-        let solution = solve_host()?;
-        let solver::Solution { mut w, a, b, c } = solution;
-        drop(witness);
-        if let Some(scope) = &_reclaim {
-            scope.release_unused(&mut w);
-        }
-        let started = trace("solve", started);
-        #[cfg(all(gpu_wgpu, target_os = "android"))]
-        if std::env::var("ZOPRO_ANDROID_EULER_EAGER_QUOTIENT").as_deref() == Ok("1") {
-            if let Some(gpu) = self.android_euler_cpu_witness_gpu(omit_b) {
-                return self.android_euler_cpu_witness(
-                    gpu, AndroidEulerRows::Host([&a, &b]), AndroidWitnessScalars::Wires(plan, &mut w), omit_b,
-                );
-            }
-        }
-        use rayon::prelude::*;
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        {
-            let paired = materialize_c
-                && !self.has_gpu()
-                && omit_b
-                && self.apple_small_msm_overlap()
-                && self.lagrange.as_ref().is_none_or(|queries| {
-                    queries.folded.is_none() && queries.constraints.is_empty()
-                })
-                && self.plan.has_apple_small_quotient()
-                && msm_affine::apple_fused_kh_enabled(self.k.len(), self.domain - 1)
-                && msm_affine::apple_g2_three_parts_enabled()
-                && std::env::var("ZOPRO_CPU_WITNESS_GROUP_PREP").as_deref() != Ok("0");
-            if paired {
-                // Give more of the pool to the quotient and G1 MSMs when
-                // the G2 query can finish on fewer workers.
-                let g1 = match self.domain {
-                    65536 if self.a.len() < 24576 => 12,
-                    131072 => match self.b2.len() {
-                        0..65536 | 90112..122880 => 13,
-                        65536..90112 => 12,
-                        _ => APPLE_SMALL_PAIRED_G1_WORKERS,
-                    },
-                    _ => APPLE_SMALL_PAIRED_G1_WORKERS,
-                };
-                if let Some(pools) = apple_msm_pool(g1).zip(apple_msm_pool(18 - g1)) {
-                    return Ok(self.apple_small_paired_cpu_parts(plan, &w, (a, b, c), pools));
-                }
-            }
-        }
-        #[cfg(all(
-            zopro_resource_schedule,
-            feature = "ifma8",
-            target_arch = "x86_64",
-            target_os = "linux",
-            target_feature = "avx512ifma",
-            target_feature = "avx512vl",
-            target_feature = "avx512dq",
-            not(no_ifma)
-        ))]
-        let offsets = self
-            .wire_offsets
-            .as_deref()
-            .filter(|_| omit_b && !self.canonical_wires);
-        #[cfg(all(
-            zopro_resource_schedule,
-            feature = "ifma8",
-            target_arch = "x86_64",
-            target_os = "linux",
-            target_feature = "avx512ifma",
-            target_feature = "avx512vl",
-            target_feature = "avx512dq",
-            not(no_ifma)
-        ))]
-        if let Some(offsets) = offsets {
-            offsets.apply(&mut w);
-        }
-        let (mut sa, mut sb): (Vec<_>, Vec<_>) = rayon::join(
-            || plan.a_indices.par_iter().map(|&i| w[i as usize]).collect(),
-            || plan.b_indices.par_iter().map(|&i| w[i as usize]).collect(),
-        );
-        trace("extract-scalars", started);
-        let (public, private) = w.split_at_mut(plan.n_public);
-        #[cfg(all(
-            zopro_resource_schedule,
-            feature = "ifma8",
-            target_arch = "x86_64",
-            target_os = "linux",
-            target_feature = "avx512ifma",
-            target_feature = "avx512vl",
-            target_feature = "avx512dq",
-            not(no_ifma)
-        ))]
-        if let Some(offsets) = offsets {
-            // The folded public term still needs the original public values.
-            offsets.restore_public(public);
-        }
-        let c = (!derive_c).then_some(c);
-        self.compute_parts(
-            &mut sa, &mut sb, private, a, b, c, Some(public), omit_b,
-            #[cfg(gpu)] direct,
-            #[cfg(gpu)] folded_c,
-        )
     }
     pub fn commitment(
         &self,
@@ -2423,7 +2110,9 @@ impl Key {
     #[doc(hidden)]
     pub fn msm_scalars(&self, witness: &[u8]) -> Result<[Vec<Fr>; 3], String> {
         let plan = self.solver.as_ref().ok_or("no prepared solver")?;
-        let solution = plan.solve_in(&frs(witness), self.domain)?;
+        let solution = plan
+            .solve_in(&frs(witness), self.domain)
+            .map_err(|e| e.to_string())?;
         Ok([
             plan.a_indices
                 .iter()
@@ -3866,6 +3555,325 @@ pub fn decode_frs(data: &[u8]) -> Vec<Fr> {
     frs(data)
 }
 
+impl Key {
+    /// `solve_parts` for hosts outside JavaScript: an unsatisfied
+    /// constraint is told apart from every other failure.
+    pub fn solve(&self, witness: &[u8]) -> Result<Vec<u8>, SolveError> {
+        self.solve_inner(witness, false)
+    }
+
+    fn solve_inner(&self, witness: &[u8], omit_b: bool) -> Result<Vec<u8>, SolveError> {
+        #[cfg(all(
+            zopro_small_core_entry,
+            zopro_real_kh,
+            target_arch = "x86_64",
+            target_os = "linux",
+            target_feature = "avx512ifma",
+            target_feature = "avx512vl",
+            target_feature = "avx512dq",
+            feature = "ifma8",
+            not(no_ifma)
+        ))]
+        if self.solver.is_some()
+            && self.canonical_wires
+            && !self.has_gpu()
+            && affine_msm()
+            && self.equal_witness.is_none()
+            && rayon::current_thread_index().is_none()
+            && crate::simd::cpu_option("ZOPRO_CPU_SMALL_CORE_ENTRY")
+            && self.lagrange.as_ref().is_some_and(|q| {
+                q.folded.as_ref().is_some_and(|f| {
+                    msm_affine::fused_kh::eligible(
+                        omit_b,
+                        q.product_scale,
+                        f.private.len(),
+                        self.plan.size(),
+                    )
+                })
+            })
+        {
+            // Reuse the existing worker pool; create the proof scope only once,
+            // in the recursive worker call. Larger query paths retain their entry.
+            if std::env::var_os("ZOPRO_SMALL_CORE_ENTRY_TRACE").is_some() {
+                eprintln!("SMALL_CORE_ENTRY entered");
+            }
+            return rayon::join(
+                || {
+                    assert!(rayon::current_thread_index().is_some());
+                    self.solve_inner(witness, omit_b)
+                },
+                || (),
+            )
+            .0;
+        }
+        let _reclaim = (!self.has_gpu()).then(|| alloc::ProofScope::enter(self.proof_workspace));
+        let plan = self.solver.as_ref().ok_or("no prepared solver")?;
+        if !witness.len().is_multiple_of(32) {
+            return Err("invalid witness encoding".into());
+        }
+        let started = crate::time::Instant::now();
+        let slots: &[usize] = &[];
+        #[cfg(all(not(target_arch = "wasm32"), target_endian = "little"))]
+        let slots = self
+            .lagrange
+            .as_ref()
+            .and_then(|q| q.folded.as_ref())
+            .map_or(slots, |folded| &folded.slots);
+        #[cfg(gpu)]
+        let folded_c = self.lagrange.as_ref()
+            .and_then(|queries| queries.folded.as_ref())
+            .filter(|_| self.metal_euler_rows.is_some() && self.gpu_quotient && self.has_gpu());
+        #[cfg(gpu)]
+        let slots = folded_c.map_or(slots, |folded| folded.slots.as_slice());
+        let materialize_c = true;
+        #[cfg(all(not(target_arch = "wasm32"), target_endian = "little"))]
+        let materialize_c = materialize_c
+            && !(self.lagrange.as_ref().is_some_and(|q| q.folded.is_some())
+                && crate::simd::cpu_option("ZOPRO_CPU_FOLD_SKIP_C"));
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_os = "linux",
+            target_feature = "avx512ifma",
+            target_feature = "avx512vl",
+            target_feature = "avx512dq",
+            feature = "ifma8",
+            not(no_ifma)
+        ))]
+        if self.canonical_wires && !self.has_gpu() && affine_msm() && self.equal_witness.is_none() {
+            if let Some(queries) = &self.lagrange {
+                if let Some(folded) = &queries.folded {
+                    return self.solve_canonical_wires(
+                        plan,
+                        &frs(witness),
+                        materialize_c,
+                        queries,
+                        folded,
+                        omit_b,
+                        _reclaim.as_ref(),
+                    );
+                }
+            }
+        }
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let instruction_pool = if self.has_gpu() {
+            None
+        } else {
+            select_solver_pool(
+                self.solver_pool.as_deref(),
+                self.frontend_pool.as_deref(),
+                || std::env::var_os("ZOPRO_CPU_SOLVER_FRONTEND").is_some_and(|value| value == "1"),
+            )
+        };
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let instruction_pool = None;
+        #[cfg(gpu)]
+        let derive_c = folded_c.is_none()
+            && self.gpu_quotient
+            && self.gpu.as_ref().is_some_and(|gpu| gpu.derive_c);
+        #[cfg(not(gpu))]
+        let derive_c = false;
+        let witness = frs(witness);
+        #[cfg(gpu)]
+        let wants_c = materialize_c && folded_c.is_none() && !derive_c;
+        #[cfg(not(gpu))]
+        let wants_c = materialize_c && !derive_c;
+        #[cfg(all(gpu_wgpu, target_os = "android"))]
+        let wants_c = wants_c && !(self.basis_only && self.has_gpu());
+        #[cfg(all(gpu_wgpu, target_os = "android"))]
+        if !wants_c && std::env::var("ZOPRO_ANDROID_EULER_RECYCLE_ROWS").as_deref() == Ok("1") {
+            if let Some(gpu) = self.android_euler_cpu_witness_gpu(omit_b) {
+                if let Ok(mut storage) = gpu.euler_solver_storage.try_lock() {
+                    let reused = storage.is_some();
+                    let mut workspace = storage.take().unwrap_or_else(|| {
+                        let row = || zero_frs(plan.n_constraints, plan.n_constraints);
+                        let (a, b) = rayon::join(row, row);
+                        AndroidEulerSolverStorage { rows: [a, b], wires: None }
+                    });
+                    let recycle_wires = std::env::var("ZOPRO_ANDROID_EULER_RECYCLE_WIRES").as_deref() == Ok("1");
+                    let wires = workspace.wires.take().filter(|_| recycle_wires);
+                    let wires_reused = wires.is_some();
+                    let solver::Solution { mut w, .. } = plan.solve_with_clean_euler_rows(
+                        &witness, self.domain, slots, &mut workspace.rows, wires,
+                    )?;
+                    trace("solve", started);
+                    #[cfg(feature = "trace")]
+                    log::info!("ZOPRO_TRACE vulkan-solver recycled evaluation rows reused={reused} wires={wires_reused}");
+                    let scalars = if recycle_wires {
+                        AndroidWitnessScalars::RecycledWires(plan, &mut w)
+                    } else {
+                        AndroidWitnessScalars::Wires(plan, &mut w)
+                    };
+                    let proof = self.android_euler_cpu_witness(
+                        gpu, AndroidEulerRows::Recycled(&mut workspace.rows), scalars, omit_b,
+                    )?;
+                    if recycle_wires {
+                        workspace.wires = Some(w);
+                    }
+                    *storage = Some(workspace);
+                    return Ok(proof);
+                }
+            }
+        }
+        #[cfg(all(gpu_wgpu, target_os = "android"))]
+        if !wants_c && std::env::var("ZOPRO_ANDROID_EULER_DIRECT_ROWS").as_deref() == Ok("1") {
+            if let Some(gpu) = self.android_euler_cpu_witness_gpu(omit_b) {
+                // Hold both workspaces in the same order as the ordinary
+                // quotient path until all GPU and CPU readers are done.
+                let mut z = gpu.z.lock().unwrap();
+                let mut quotient = gpu.quotient.lock().unwrap();
+                if quotient.has_mapped_euler_input() {
+                    // SAFETY: the mapping owns the two disjoint output rows.
+                    // All solver workers join before the callback returns.
+                    let solver::Solution { mut w, .. } = unsafe {
+                        quotient.write_euler_input(|rows, n| {
+                            plan.solve_with_vulkan_rows(&witness, self.domain, slots, rows, n)
+                        })?
+                    };
+                    trace("solve", started);
+                    #[cfg(feature = "trace")]
+                    log::info!("ZOPRO_TRACE vulkan-solver direct evaluation rows");
+                    return Ok(self.android_euler_cpu_witness(
+                        gpu,
+                        AndroidEulerRows::Device {
+                            z: &mut z,
+                            quotient: &mut quotient,
+                            rows: plan.n_constraints,
+                        },
+                        AndroidWitnessScalars::Wires(plan, &mut w),
+                        omit_b,
+                    )?);
+                }
+            }
+        }
+        #[cfg(gpu)]
+        let mut direct = if omit_b && materialize_c && self.gpu_quotient
+            && can_prepare_large_iphone_schedule(self.domain)
+        {
+            self.gpu.as_ref().map(|gpu| gpu.quotient.lock().unwrap())
+        } else {
+            None
+        };
+        let solve_host = || plan.solve_with_pool(
+            &witness, self.domain, slots, wants_c, instruction_pool,
+        );
+        #[cfg(gpu)]
+        let solution = match direct.as_mut() {
+            Some(q) => {
+                #[cfg(feature = "trace")]
+                log::info!("ZOPRO_TRACE metal-quotient-direct-rows");
+                // SAFETY: this lock exclusively owns the shared evaluation buffer.
+                // The previous proof waited for its queued quotient before unlocking.
+                unsafe {
+                    q.write_rows(|rows| {
+                        plan.solve_with_metal_rows(&witness, self.domain, slots, wants_c, rows)
+                    })?
+                }
+            }
+            None => solve_host()?,
+        };
+        #[cfg(not(gpu))]
+        let solution = solve_host()?;
+        let solver::Solution { mut w, a, b, c } = solution;
+        drop(witness);
+        if let Some(scope) = &_reclaim {
+            scope.release_unused(&mut w);
+        }
+        let started = trace("solve", started);
+        #[cfg(all(gpu_wgpu, target_os = "android"))]
+        if std::env::var("ZOPRO_ANDROID_EULER_EAGER_QUOTIENT").as_deref() == Ok("1") {
+            if let Some(gpu) = self.android_euler_cpu_witness_gpu(omit_b) {
+                return Ok(self.android_euler_cpu_witness(
+                    gpu, AndroidEulerRows::Host([&a, &b]), AndroidWitnessScalars::Wires(plan, &mut w), omit_b,
+                )?);
+            }
+        }
+        use rayon::prelude::*;
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            let paired = materialize_c
+                && !self.has_gpu()
+                && omit_b
+                && self.apple_small_msm_overlap()
+                && self.lagrange.as_ref().is_none_or(|queries| {
+                    queries.folded.is_none() && queries.constraints.is_empty()
+                })
+                && self.plan.has_apple_small_quotient()
+                && msm_affine::apple_fused_kh_enabled(self.k.len(), self.domain - 1)
+                && msm_affine::apple_g2_three_parts_enabled()
+                && std::env::var("ZOPRO_CPU_WITNESS_GROUP_PREP").as_deref() != Ok("0");
+            if paired {
+                // Give more of the pool to the quotient and G1 MSMs when
+                // the G2 query can finish on fewer workers.
+                let g1 = match self.domain {
+                    65536 if self.a.len() < 24576 => 12,
+                    131072 => match self.b2.len() {
+                        0..65536 | 90112..122880 => 13,
+                        65536..90112 => 12,
+                        _ => APPLE_SMALL_PAIRED_G1_WORKERS,
+                    },
+                    _ => APPLE_SMALL_PAIRED_G1_WORKERS,
+                };
+                if let Some(pools) = apple_msm_pool(g1).zip(apple_msm_pool(18 - g1)) {
+                    return Ok(self.apple_small_paired_cpu_parts(plan, &w, (a, b, c), pools));
+                }
+            }
+        }
+        #[cfg(all(
+            zopro_resource_schedule,
+            feature = "ifma8",
+            target_arch = "x86_64",
+            target_os = "linux",
+            target_feature = "avx512ifma",
+            target_feature = "avx512vl",
+            target_feature = "avx512dq",
+            not(no_ifma)
+        ))]
+        let offsets = self
+            .wire_offsets
+            .as_deref()
+            .filter(|_| omit_b && !self.canonical_wires);
+        #[cfg(all(
+            zopro_resource_schedule,
+            feature = "ifma8",
+            target_arch = "x86_64",
+            target_os = "linux",
+            target_feature = "avx512ifma",
+            target_feature = "avx512vl",
+            target_feature = "avx512dq",
+            not(no_ifma)
+        ))]
+        if let Some(offsets) = offsets {
+            offsets.apply(&mut w);
+        }
+        let (mut sa, mut sb): (Vec<_>, Vec<_>) = rayon::join(
+            || plan.a_indices.par_iter().map(|&i| w[i as usize]).collect(),
+            || plan.b_indices.par_iter().map(|&i| w[i as usize]).collect(),
+        );
+        trace("extract-scalars", started);
+        let (public, private) = w.split_at_mut(plan.n_public);
+        #[cfg(all(
+            zopro_resource_schedule,
+            feature = "ifma8",
+            target_arch = "x86_64",
+            target_os = "linux",
+            target_feature = "avx512ifma",
+            target_feature = "avx512vl",
+            target_feature = "avx512dq",
+            not(no_ifma)
+        ))]
+        if let Some(offsets) = offsets {
+            // The folded public term still needs the original public values.
+            offsets.restore_public(public);
+        }
+        let c = (!derive_c).then_some(c);
+        Ok(self.compute_parts(
+            &mut sa, &mut sb, private, a, b, c, Some(public), omit_b,
+            #[cfg(gpu)] direct,
+            #[cfg(gpu)] folded_c,
+        )?)
+    }
+}
+
 #[cfg(all(test, gpu_any))]
 mod gpu_tests {
     use super::*;
@@ -4023,7 +4031,7 @@ impl Key {
         folded: &lagrange::Folded,
         omit_b: bool,
         reclaim: Option<&alloc::ProofScope>,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<Vec<u8>, SolveError> {
         use msm_affine::{canonical, msm_canonical as msm, msm_grouped, msm_raw, scalar_groups};
         use rayon::prelude::*;
         #[cfg(all(
@@ -4037,7 +4045,7 @@ impl Key {
             not(no_ifma)
         ))]
         let offsets = self.wire_offsets.as_ref().filter(|_| omit_b);
-        let prepare = || -> Result<_, String> {
+        let prepare = || -> Result<_, SolveError> {
             let solver::Solution { mut w, a, b, c } =
                 plan.solve_in_with_slots(witness, self.domain, &folded.slots, materialize_c)?;
             if let Some(scope) = reclaim {
@@ -4342,7 +4350,7 @@ impl Key {
         let prepare_with_quotient = || {
             let (w, sa, sb, a, b, correction) = prepare()?;
             let product = queries.product_values(&self.plan, a, b, None);
-            Ok::<_, String>((w, sa, sb, product, correction))
+            Ok::<_, SolveError>((w, sa, sb, product, correction))
         };
         let (w, sa, sb, product, correction) = match frontend {
             Some(pool) => pool.install(prepare_with_quotient),
@@ -4393,7 +4401,7 @@ impl Key {
         &self,
         witness: &[u8],
         fixed: &groth16::PreparedFixedPoints,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<Vec<u8>, SolveError> {
         if !self.supports_rerandomized_solve() {
             return Err("the active backend cannot solve a randomized proof".into());
         }
