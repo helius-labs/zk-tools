@@ -5,7 +5,7 @@
 set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 repository="https://github.com/helius-labs/zolana.git"
-revision="ff8517bcca9c59ae21ad754c69edef8293cebd61" # main (proving-keys/99205806fef72189)
+revision="ff8517bcca9c59ae21ad754c69edef8293cebd61" # main (proving-keys/db72024bf9791588)
 dir="$here/zolana"
 if [[ ! -d "$dir/.git" ]]; then
   git init -q "$dir"
